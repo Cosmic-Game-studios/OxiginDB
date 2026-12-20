@@ -1,0 +1,423 @@
+//! One frame per committed transaction. The header checksum covers the frame
+//! offset as well as both length and payload checksum. Check it *before* using
+//! the length to decide whether a short final write can be discarded.
+
+use crate::model::{Expr, Operand, Statement, Value};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+const MAGIC: &[u8; 12] = b"OXIGINDB\x01\0\0\0";
+const TAG: &[u8; 4] = b"TXN1";
+const HEADER: usize = 16;
+const MAX_PAYLOAD: usize = 128 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenMode {
+    OpenOrCreate,
+    CreateNew,
+    Existing,
+}
+
+#[derive(Debug)]
+pub struct Wal {
+    file: File,
+    bytes: u64,
+    poisoned: bool,
+}
+
+fn io_error(error: io::Error) -> String {
+    format!("Could not access the transaction log ({error})")
+}
+
+fn header_checksum(offset: u64, header: &[u8]) -> [u8; 4] {
+    let mut hash = crc32fast::Hasher::new();
+    hash.update(&offset.to_le_bytes());
+    hash.update(&header[..12]);
+    hash.finalize().to_le_bytes()
+}
+
+// serde_json represents nonfinite floats as null and limits nesting on read.
+// Enforce these invariants even for ASTs constructed outside the SQL parser.
+fn finite(value: &Value) -> bool {
+    !matches!(value, Value::Real(x) if !x.is_finite())
+}
+
+fn valid_expr(expr: &Expr, depth: usize) -> bool {
+    if depth > 55 {
+        return false;
+    }
+    let valid = |operand: &Operand| !matches!(operand, Operand::Literal(v) if !finite(v));
+    match expr {
+        Expr::Compare(a, _, b) => valid(a) && valid(b),
+        Expr::IsNull(a, _) => valid(a),
+        Expr::And(a, b) | Expr::Or(a, b) => valid_expr(a, depth + 1) && valid_expr(b, depth + 1),
+        Expr::Not(a) => valid_expr(a, depth + 1),
+    }
+}
+
+fn valid_mutation(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::Insert { rows, .. } => rows.iter().flatten().all(finite),
+        Statement::Update {
+            assignments,
+            filter,
+            ..
+        } => {
+            assignments.iter().all(|(_, v)| finite(v))
+                && filter.as_ref().is_none_or(|e| valid_expr(e, 0))
+        }
+        Statement::Delete { filter, .. } => filter.as_ref().is_none_or(|e| valid_expr(e, 0)),
+        Statement::CreateTable { .. }
+        | Statement::DropTable { .. }
+        | Statement::CreateIndex { .. }
+        | Statement::DropIndex { .. } => true,
+        _ => false,
+    }
+}
+
+impl Wal {
+    /// Locks the file for the lifetime of this handle. If replay fails, the
+    /// caller must discard its partially reconstructed in-memory state.
+    pub fn open(
+        path: &Path,
+        replay: impl FnMut(Vec<Statement>) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        Self::open_with(path, OpenMode::OpenOrCreate, replay)
+    }
+
+    pub(crate) fn open_with(
+        path: &Path,
+        mode: OpenMode,
+        replay: impl FnMut(Vec<Statement>) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        // The OS arbitrates creation. Keep that same handle for locking,
+        // initialization, recovery and all later appends.
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(mode == OpenMode::OpenOrCreate)
+            .create_new(mode == OpenMode::CreateNew)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| match (mode, e.kind()) {
+                (OpenMode::CreateNew, io::ErrorKind::AlreadyExists) => {
+                    format!(
+                        "'{}' already exists. Choose a new file name.",
+                        path.display()
+                    )
+                }
+                (OpenMode::Existing, io::ErrorKind::NotFound) => {
+                    format!("Database '{}' does not exist.", path.display())
+                }
+                _ => format!("Could not open '{}' ({e})", path.display()),
+            })?;
+        file.try_lock().map_err(|e| {
+            format!(
+                "'{}' is already open or cannot be locked ({e})",
+                path.display()
+            )
+        })?;
+        let size = file.metadata().map_err(io_error)?.len();
+        if mode == OpenMode::Existing && size == 0 {
+            return Err(format!(
+                "'{}' is empty and has no OxiginDB header.",
+                path.display()
+            ));
+        }
+        if mode == OpenMode::CreateNew && size != 0 {
+            return Err(format!(
+                "'{}' was modified during creation.",
+                path.display()
+            ));
+        }
+        let bytes = if size == 0 {
+            file.write_all(MAGIC)
+                .and_then(|_| file.sync_all())
+                .map_err(io_error)?;
+            #[cfg(unix)]
+            {
+                let dir = path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                File::open(dir)
+                    .and_then(|f| f.sync_all())
+                    .map_err(io_error)?;
+            }
+            MAGIC.len() as u64
+        } else {
+            let end = recover(&file, size, replay)?;
+            if end < size {
+                file.set_len(end)
+                    .and_then(|_| file.sync_all())
+                    .map_err(io_error)?;
+            }
+            file.seek(SeekFrom::Start(end)).map_err(io_error)?;
+            end
+        };
+        Ok(Self {
+            file,
+            bytes,
+            poisoned: false,
+        })
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn append(&mut self, statements: &[Statement]) -> Result<(), String> {
+        if self.poisoned {
+            return Err("Writes disabled after an I/O error. Reopen the database.".into());
+        }
+        if statements.is_empty() {
+            return Ok(());
+        }
+        if !statements.iter().all(valid_mutation) {
+            return Err(
+                "The transaction contains statements or values that cannot be stored.".into(),
+            );
+        }
+        let mut frame = vec![0; HEADER];
+        serde_json::to_writer(&mut frame, statements)
+            .map_err(|e| format!("Could not serialize the transaction ({e})"))?;
+        let len = frame.len() - HEADER;
+        if len > MAX_PAYLOAD {
+            return Err("The transaction exceeds the 128 MiB log entry limit.".into());
+        }
+        let crc = crc32fast::hash(&frame[HEADER..]);
+        frame[..4].copy_from_slice(TAG);
+        frame[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        frame[8..12].copy_from_slice(&crc.to_le_bytes());
+        let check = header_checksum(self.bytes, &frame);
+        frame[12..HEADER].copy_from_slice(&check);
+
+        self.poisoned = true;
+        if let Err(write) = self
+            .file
+            .write_all(&frame)
+            .and_then(|_| self.file.sync_all())
+        {
+            // Never append beyond a torn write. A failed sync can leave an
+            // entire, replayable transaction on disk until truncation is durable.
+            if let Err(repair) = self
+                .file
+                .set_len(self.bytes)
+                .and_then(|_| self.file.sync_all())
+                .and_then(|_| self.file.seek(SeekFrom::Start(self.bytes)))
+            {
+                return Err(format!(
+                    "Write failed ({write}). The status of the last transaction is unknown ({repair}). Reopen the database."
+                ));
+            }
+            self.poisoned = false;
+            return Err(io_error(write));
+        }
+        self.bytes += frame.len() as u64;
+        self.poisoned = false;
+        Ok(())
+    }
+}
+
+fn recover(
+    file: &File,
+    size: u64,
+    mut replay: impl FnMut(Vec<Statement>) -> Result<(), String>,
+) -> Result<u64, String> {
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut magic = [0; MAGIC.len()];
+    if size < MAGIC.len() as u64 || {
+        reader.read_exact(&mut magic).map_err(io_error)?;
+        &magic != MAGIC
+    } {
+        return Err("Invalid OxiginDB file or unsupported file version.".into());
+    }
+    let mut offset = MAGIC.len() as u64;
+    let mut payload = Vec::new();
+    while offset < size {
+        let remaining = size - offset;
+        let n = remaining.min(HEADER as u64) as usize;
+        let mut header = [0; HEADER];
+        reader.read_exact(&mut header[..n]).map_err(io_error)?;
+        let prefix = n.min(TAG.len());
+        if header[..prefix] != TAG[..prefix]
+            || (n > 12 && header[12..n] != header_checksum(offset, &header)[..n - 12])
+        {
+            return Err(format!("Corrupt transaction header at byte {offset}."));
+        }
+        if n < HEADER {
+            break;
+        }
+        let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+        if !(1..=MAX_PAYLOAD).contains(&len) {
+            return Err(format!("Invalid transaction length at byte {offset}."));
+        }
+        let total = (HEADER + len) as u64;
+        if total > remaining {
+            break;
+        }
+        payload.resize(len, 0);
+        reader.read_exact(&mut payload).map_err(io_error)?;
+        if crc32fast::hash(&payload).to_le_bytes() != header[8..12] {
+            return Err(format!("Checksum mismatch at byte {offset}."));
+        }
+        let batch: Vec<Statement> = serde_json::from_slice(&payload)
+            .map_err(|e| format!("Invalid transaction at byte {offset} ({e})"))?;
+        if batch.is_empty() || !batch.iter().all(valid_mutation) {
+            return Err(format!("Invalid transaction at byte {offset}."));
+        }
+        replay(batch)
+            .map_err(|e| format!("Could not replay transaction at byte {offset} ({e})"))?;
+        offset += total;
+    }
+    Ok(offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn open(path: &Path) -> Wal {
+        Wal::open(path, |_| Ok(())).unwrap()
+    }
+
+    fn insert(x: f64) -> Statement {
+        Statement::Insert {
+            table: "umsatz".into(),
+            columns: vec![],
+            rows: vec![vec![Value::Text("€".into()), Value::Real(x.into())]],
+        }
+    }
+
+    #[test]
+    fn exclusive_until_drop_and_replay_per_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let mut wal = open(&path);
+        assert!(Wal::open(&path, |_| Ok(())).is_err());
+        let batches = vec![
+            vec![insert(0.1), insert(f64::from_bits(1))],
+            vec![insert(f64::MAX)],
+        ];
+        for batch in &batches {
+            wal.append(batch).unwrap();
+        }
+        let bytes = wal.bytes();
+        drop(wal);
+        let mut seen = Vec::new();
+        let wal = Wal::open(&path, |batch| {
+            seen.push(batch);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, batches);
+        assert_eq!(wal.bytes(), bytes);
+        assert_eq!(fs::metadata(path).unwrap().len(), bytes);
+    }
+
+    #[test]
+    fn torn_tail_recovers_last_whole_batch_then_accepts_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let mut wal = open(&path);
+        wal.append(&[insert(1.0)]).unwrap();
+        let end = wal.bytes() as usize;
+        wal.append(&[insert(2.0), insert(3.0)]).unwrap();
+        drop(wal);
+        let source = fs::read(&path).unwrap();
+        for n in [1, 4, 8, 12, 15, 16, 23, source.len() - end - 1] {
+            fs::write(&path, &source[..end + n]).unwrap();
+            let mut rows = Vec::new();
+            let mut wal = Wal::open(&path, |batch| {
+                rows.extend(batch);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(rows, vec![insert(1.0)]);
+            assert_eq!(wal.bytes() as usize, end);
+            assert_eq!(fs::metadata(&path).unwrap().len() as usize, end);
+            wal.append(&[insert(2.0), insert(3.0)]).unwrap();
+            drop(wal);
+            assert_eq!(fs::read(&path).unwrap(), source);
+        }
+    }
+
+    #[test]
+    fn damaged_data_and_replay_failures_never_truncate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        open(&path).append(&[insert(1.0)]).unwrap();
+        let source = fs::read(&path).unwrap();
+        assert!(Wal::open(&path, |_| Err("Schema error".into())).is_err());
+        assert_eq!(fs::read(&path).unwrap(), source);
+        let base = MAGIC.len();
+        for i in [0, 8, base, base + 6, base + 8, base + 15, source.len() - 1] {
+            let mut damaged = source.clone();
+            damaged[i] ^= 1;
+            fs::write(&path, &damaged).unwrap();
+            assert!(Wal::open(&path, |_| panic!("corrupt frame replayed")).is_err());
+            assert_eq!(fs::read(&path).unwrap(), damaged);
+        }
+    }
+
+    #[test]
+    fn invalid_input_does_not_poison_a_healthy_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let mut wal = open(&path);
+        wal.append(&[]).unwrap();
+        assert!(wal.append(&[Statement::Begin]).is_err());
+        assert!(wal.append(&[insert(f64::NAN)]).is_err());
+        assert_eq!(wal.bytes(), MAGIC.len() as u64);
+        wal.append(&[insert(1.0)]).unwrap();
+        drop(wal);
+        assert!(open(&path).bytes() > MAGIC.len() as u64);
+    }
+
+    #[test]
+    fn maximum_accepted_filter_depth_can_be_replayed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let predicate = Expr::Compare(
+            Operand::Column("id".into()),
+            crate::model::Op::Eq,
+            Operand::Literal(Value::Int(1)),
+        );
+        let filter = (0..55).fold(predicate.clone(), |acc, _| {
+            Expr::Or(Box::new(acc), Box::new(predicate.clone()))
+        });
+        let statement = Statement::Delete {
+            table: "test".into(),
+            filter: Some(filter),
+        };
+        open(&path)
+            .append(std::slice::from_ref(&statement))
+            .unwrap();
+        Wal::open(&path, |batch| {
+            assert_eq!(batch, std::slice::from_ref(&statement));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn failed_truncation_disallows_further_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        drop(open(&path));
+        let mut wal = Wal {
+            file: File::open(&path).unwrap(), // read-only to force both I/O failures
+            bytes: MAGIC.len() as u64,
+            poisoned: false,
+        };
+        assert!(wal.append(&[insert(0.0)]).is_err());
+        assert!(wal.poisoned);
+        assert!(
+            wal.append(&[insert(1.0)])
+                .unwrap_err()
+                .contains("Writes disabled")
+        );
+    }
+}

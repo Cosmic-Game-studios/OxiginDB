@@ -1,0 +1,279 @@
+use super::*;
+
+struct Harness {
+    app: Studio,
+    ctx: Context,
+}
+impl Harness {
+    fn new() -> Self {
+        let ctx = Context::default();
+        configure(&ctx);
+        let db = Database::memory();
+        db.execute(SAMPLE).unwrap();
+        let mut h = Self {
+            app: Studio::with_database(db, None, true),
+            ctx,
+        };
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h
+    }
+    fn frame(&mut self, events: Vec<Event>) {
+        let input = RawInput {
+            screen_rect: Some(rect(0., 0., 1320., 850.)),
+            events,
+            ..Default::default()
+        };
+        let _ = self.ctx.run(input, |ctx| self.app.show(ctx));
+    }
+    fn click(&mut self, x: f32, y: f32) {
+        let pos = pos2(x, y);
+        for pressed in [true, false] {
+            self.frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        self.frame(vec![]);
+    }
+    fn key(&mut self, modifiers: Modifiers, key: Key) {
+        for pressed in [true, false] {
+            self.frame(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            }]);
+        }
+    }
+    fn wait(&mut self) {
+        let start = Instant::now();
+        while self.app.pending.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(5));
+            self.frame(vec![]);
+        }
+    }
+    fn tab(&self) -> &Tab {
+        &self.app.tabs[self.app.active]
+    }
+}
+
+#[test]
+fn create_is_exclusive_and_starts_with_an_unexecuted_template() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("Atelier.oxdb");
+    let occupied = temp.path().join("Existing.oxdb");
+    std::fs::write(&occupied, b"sentinel").unwrap();
+    let mut h = Harness::new();
+    assert!(h.app.switch_to(occupied.clone(), true).is_err());
+    assert_eq!(std::fs::read(occupied).unwrap(), b"sentinel");
+    assert_eq!(h.tab().order.len(), 50);
+    assert!(h.app.switch_to(path.clone(), false).is_err());
+    assert!(!path.exists());
+    h.app.switch_to(path.clone(), true).unwrap();
+    assert_eq!(h.app.path.as_ref(), Some(&path));
+    assert!(!h.app.sample);
+    assert!(h.app.schema.tables.is_empty());
+    assert!(h.app.log.is_empty());
+    assert!(h.tab().result.is_none());
+    assert_eq!(h.tab().text, h.app.lang.text(TEMPLATE, TEMPLATE_DE));
+    drop(h);
+
+    // Even if this path is later used as the default sample, leave it empty.
+    let db = Studio::open(&path, true).unwrap();
+    assert!(db.schema().unwrap().tables.is_empty());
+    drop(db);
+    let mut h = Harness::new();
+    h.app.switch_to(path.clone(), false).unwrap();
+    h.key(Modifiers::COMMAND, Key::Enter);
+    h.wait();
+    assert_eq!(h.app.schema.tables.len(), 1);
+    drop(h);
+    assert_eq!(
+        Database::open_existing(path)
+            .unwrap()
+            .schema()
+            .unwrap()
+            .tables[0]
+            .rows,
+        1
+    );
+}
+
+#[test]
+fn release_is_visible_in_both_languages_at_minimum_size() {
+    assert!(window_title().contains(RELEASE));
+    assert!(RELEASE.contains("Pre-Preview"));
+    let mut h = Harness::new();
+    for lang in [Lang::En, Lang::De] {
+        h.app.set_language(lang);
+        h.app.notify(lang.text(
+            "Wait for the query to finish.",
+            "Bitte das Ende der Abfrage abwarten.",
+        ));
+        let render = |h: &mut Harness| {
+            let input = RawInput {
+                screen_rect: Some(rect(0., 0., 880., 590.)),
+                ..Default::default()
+            };
+            h.ctx
+                .run(input, |ctx| h.app.show(ctx))
+                .shapes
+                .into_iter()
+                .filter_map(|s| {
+                    if let Shape::Text(t) = s.shape {
+                        Some((
+                            t.galley.text().to_owned(),
+                            Rect::from_min_size(t.pos, t.galley.size()).intersect(s.clip_rect),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let text = render(&mut h);
+        let (_, area) = text.iter().find(|(t, _)| t.contains(RELEASE)).unwrap();
+        assert!(
+            area.width() > 100.
+                && area.top() >= 561.
+                && area.bottom() <= 590.
+                && area.right() <= 880.
+        );
+        for (t, r) in &text {
+            assert!(
+                t.contains(RELEASE) || !area.intersects(*r),
+                "Overlap with {t:?} at {r:?}, version at {area:?}"
+            );
+        }
+        h.app.help = true;
+        render(&mut h);
+        let help = render(&mut h);
+        assert!(help.iter().any(|(t, _)| t.contains(RELEASE)
+            && t.contains(lang.text("Local SQL database", "Lokale SQL-Datenbank"))));
+        h.app.help = false;
+    }
+}
+
+#[test]
+fn language_switch_preserves_sql_and_user_titles() {
+    let mut h = Harness::new();
+    h.click(813., 30.);
+    assert_eq!(h.app.lang, Lang::En);
+    assert_eq!(h.tab().title, "Orders");
+    let initial_sql = h.tab().text.clone();
+    h.app.add("Orders", "SELECT * FROM kunden;");
+    h.frame(vec![]);
+    h.click(849., 30.);
+    assert_eq!(h.app.lang, Lang::De);
+    assert_eq!(h.app.tabs[0].title, "Bestellungen");
+    assert_eq!(h.app.tabs[0].text, initial_sql);
+    assert_eq!(h.tab().title, "Orders");
+    h.key(Modifiers::COMMAND, Key::T);
+    h.frame(vec![Event::Text("SELECT * FROM kunden".into())]);
+    assert_eq!(h.tab().title, "Abfrage");
+    h.click(813., 30.);
+    assert_eq!(h.tab().title, "Query");
+    assert!(h.tab().dirty);
+    assert_eq!(h.tab().text, "SELECT * FROM kunden");
+    assert_eq!(h.app.tabs[0].order.len(), 50);
+    assert_eq!(h.app.lang.rows(1), "1 row");
+    assert_eq!(Lang::De.rows(2), "2 Zeilen");
+}
+
+#[test]
+fn sql_completion() {
+    let mut h = Harness::new();
+    h.key(Modifiers::COMMAND, Key::T);
+    for (input, expected) in [("Sel", "SELECT"), (" * FROM ku", "SELECT * FROM kunden")] {
+        h.frame(vec![Event::Text(input.into())]);
+        h.key(Modifiers::COMMAND, Key::Space);
+        assert!(h.tab().completion.open);
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.tab().text, expected);
+    }
+    h.key(Modifiers::COMMAND, Key::Enter);
+    h.wait();
+    assert_eq!(h.tab().order.len(), 24);
+}
+
+#[test]
+fn editor_keyboard_and_errors() {
+    let mut h = Harness::new();
+    h.key(Modifiers::COMMAND, Key::T);
+    assert_eq!(h.app.tabs.len(), 3);
+    h.frame(vec![Event::Text("SELECT * FROM kunden;".into())]);
+    assert!(h.tab().dirty);
+    h.key(Modifiers::COMMAND, Key::Enter);
+    h.wait();
+    assert_eq!(h.tab().order.len(), 24);
+    h.key(Modifiers::COMMAND, Key::T);
+    h.frame(vec![Event::Text("SELECT missing FROM kunden".into())]);
+    h.click(315., 322.);
+    h.wait();
+    assert!(h.tab().result.as_ref().unwrap().is_err());
+    h.key(Modifiers::COMMAND, Key::B);
+    assert!(!h.app.sidebar);
+}
+
+#[test]
+fn navigation_sorting_filtering_and_history() {
+    let mut h = Harness::new();
+    assert_eq!(h.tab().order.len(), 50);
+    h.click(544., 80.);
+    assert!(h.tab().view == View::Chart);
+    assert_eq!(h.tab().order.len(), 10);
+    h.click(353., 79.);
+    h.click(376., 419.);
+    assert_eq!(h.tab().sort, Some((0, false)));
+    assert_eq!(h.tab().order[0], 49);
+    h.click(1141., 375.);
+    assert!(h.tab().searching);
+    h.frame(vec![Event::Text("hambURG".into())]);
+    assert!(h.tab().order.len() < 50 && !h.tab().order.is_empty());
+    h.click(555., 376.);
+    assert!(h.tab().view == View::Plan);
+    h.click(661., 376.);
+    assert!(h.tab().view == View::History);
+    h.click(415., 421.);
+    assert_eq!(h.app.tabs.len(), 3);
+    h.click(104., 413.);
+    h.wait();
+    assert_eq!(h.tab().title, "kunden");
+    assert_eq!(h.tab().order.len(), 24);
+}
+
+#[test]
+fn starter_and_demo_queries_are_executable() {
+    let db = Database::memory();
+    assert_eq!(db.execute(TEMPLATE).unwrap().rows.len(), 1);
+    db.execute(SAMPLE).unwrap();
+    let orders = db.execute(ORDERS).unwrap();
+    assert_eq!(orders.rows.len(), 50);
+    assert_eq!(db.execute(REVENUE).unwrap().rows.len(), 10);
+    assert!(
+        db.execute(&format!("EXPLAIN {ORDERS}"))
+            .unwrap()
+            .plan
+            .contains("Index Join")
+    );
+    let q = QueryResult {
+        columns: vec!["id".into(), "name".into()],
+        rows: vec![
+            vec![Value::Int(1), Value::Text("a,\"b\"\nc".into())],
+            vec![Value::Int(2), Value::Null],
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        results::delimited(&q, &[1, 0], ','),
+        "id,name\r\n2,\r\n1,\"a,\"\"b\"\"\nc\"\r\n"
+    );
+}

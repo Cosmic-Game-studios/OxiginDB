@@ -1,0 +1,40 @@
+name: Bug report
+description: Report a reproducible problem with the engine or an application.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please use fictional data. Keep database files, tokens and personal details out of reports.
+        [Report security concerns privately](https://github.com/Cosmic-Game-studios/OxiginDB/security/advisories/new).
+  - type: input
+    id: version
+    attributes:
+      label: OxiginDB version and operating system
+      placeholder: v0.1.0 · Pre-Preview on Windows 11 x64
+    validations:
+      required: true
+  - type: dropdown
+    id: interface
+    attributes:
+      label: Where did you see the issue?
+      options:
+        - Desktop Studio
+        - Web
+        - CLI or TCP server
+        - Rust library
+        - Build or documentation
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce it?
+      description: Include the smallest SQL or Rust example you can run on a new database.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened and what did you expect?
+    validations:
+      required: true

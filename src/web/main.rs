@@ -1,0 +1,829 @@
+//! Local browser entry point. The session cookie only contains an opaque ID.
+//! All SQL, permissions, view state and database access stay in Rust.
+
+mod catalog;
+mod workspace;
+
+use axum::{
+    Form, Router,
+    extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use oxigindb::{Database, RELEASE};
+use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
+use std::{
+    collections::HashMap,
+    env, fmt,
+    net::Ipv4Addr,
+    path::PathBuf,
+    process::ExitCode,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use subtle::ConstantTimeEq;
+use tokio::{net::TcpListener, sync::Semaphore};
+use workspace::{Reply, Workspace};
+
+const BODY_LIMIT: usize = 8 * 1024 * 1024;
+const MAX_SESSIONS: usize = 32;
+const IDLE: Duration = Duration::from_secs(3600);
+const BOOT_WINDOW: Duration = Duration::from_secs(60);
+const HELP: &str = "OxiginWeb [--db PATH] [--port 7433] [--no-open]\n\
+    Default database: Daten/Web.oxdb next to the executable. Use port 0 for an available port.";
+
+fn secret() -> Result<String, String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|e| format!("Cannot generate a session secret ({e})"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn matches_secret(expected: &str, value: &str) -> bool {
+    bool::from(expected.as_bytes().ct_eq(value.as_bytes()))
+}
+
+struct Session {
+    admin: bool,
+    state: Mutex<Active>,
+}
+
+struct Active {
+    db: Arc<Database>,
+    name: String,
+    csrf: String,
+    workspace: Workspace,
+}
+
+struct Server {
+    db: Arc<Database>,
+    catalog: catalog::Catalog,
+    host: String,
+    origin: String,
+    cookie: String,
+    admin: String,
+    viewer: String,
+    bootstrap: Mutex<Option<(Instant, String)>>,
+    sessions: Mutex<Sessions>,
+    slots: Arc<Semaphore>,
+}
+
+type App = Arc<Server>;
+type Sessions = HashMap<String, (Instant, Arc<Session>)>;
+
+impl Server {
+    fn new(
+        db: Database,
+        path: &std::path::Path,
+        port: u16,
+        auto_login: Option<String>,
+    ) -> Result<App, String> {
+        let host = if port == 80 {
+            "127.0.0.1".into()
+        } else {
+            format!("127.0.0.1:{port}")
+        };
+        Ok(Arc::new(Self {
+            db: Arc::new(db),
+            catalog: catalog::Catalog::new(path),
+            origin: format!("http://{host}"),
+            host,
+            cookie: format!("oxigin_{port}"),
+            admin: secret()?,
+            viewer: secret()?,
+            bootstrap: Mutex::new(auto_login.map(|s| (Instant::now(), s))),
+            sessions: Mutex::new(HashMap::new()),
+            slots: Arc::new(Semaphore::new(8)),
+        }))
+    }
+
+    fn cookie_id<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
+        let mut ids = headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|line| line.to_str().ok())
+            .flat_map(|line| line.split(';'))
+            .filter_map(|s| s.trim().split_once('='))
+            .filter_map(|(name, id)| (name == self.cookie).then_some(id));
+        let id = ids.next()?;
+        (ids.next().is_none() && id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then_some(id)
+    }
+
+    fn lookup(&self, headers: &HeaderMap) -> Option<Arc<Session>> {
+        let id = self.cookie_id(headers)?;
+        let mut sessions = self.sessions.lock().ok()?;
+        let now = Instant::now();
+        sessions.retain(|_, (expiry, _)| *expiry > now);
+        let (expiry, session) = sessions.get_mut(id)?;
+        *expiry = now + IDLE;
+        Some(Arc::clone(session))
+    }
+
+    fn set_cookie(&self, id: &str) -> Response {
+        let expiry = if id.is_empty() { "; Max-Age=0" } else { "" };
+        let cookie = format!(
+            "{}={id}; HttpOnly; SameSite=Strict; Path=/{expiry}",
+            self.cookie
+        );
+        ([(header::SET_COOKIE, cookie)], Redirect::to("/")).into_response()
+    }
+
+    fn sign_in(&self, headers: &HeaderMap, admin: bool) -> Response {
+        let (Ok(id), Ok(csrf)) = (secret(), secret()) else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let Ok(mut sessions) = self.sessions.lock() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let now = Instant::now();
+        sessions.retain(|_, (expiry, _)| *expiry > now);
+        if let Some(old) = self.cookie_id(headers) {
+            sessions.remove(old);
+        }
+        if sessions.len() >= MAX_SESSIONS {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "All browser sessions are occupied. Sign out of an unused session.",
+            )
+                .into_response();
+        }
+        let session = Arc::new(Session {
+            admin,
+            state: Mutex::new(Active {
+                db: self.db.clone(),
+                name: self.catalog.primary.clone(),
+                csrf,
+                workspace: Workspace::new(),
+            }),
+        });
+        sessions.insert(id.clone(), (now + IDLE, session));
+        self.set_cookie(&id)
+    }
+}
+
+// Bound field count and reject ambiguous duplicate names, including duplicate
+// action and CSRF parameters. The byte limit alone permits millions of keys.
+struct Fields(HashMap<String, String>);
+
+impl<'de> Deserialize<'de> for Fields {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Unique;
+        impl<'de> Visitor<'de> for Unique {
+            type Value = Fields;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a form with unique field names")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Fields, A::Error> {
+                let mut fields = HashMap::new();
+                while let Some((key, value)) = map.next_entry::<String, String>()? {
+                    if fields.len() >= 512 || key.len() > 256 || fields.insert(key, value).is_some()
+                    {
+                        return Err(de::Error::custom("invalid form fields"));
+                    }
+                }
+                Ok(Fields(fields))
+            }
+        }
+        deserializer.deserialize_map(Unique)
+    }
+}
+
+fn one<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(key).iter();
+    let first = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(first)
+}
+
+fn check_request(app: &Server, req: &Request) -> Result<(), StatusCode> {
+    let headers = req.headers();
+    if one(headers, "host") != Some(&app.host)
+        || req
+            .uri()
+            .authority()
+            .is_some_and(|a| a.as_str() != app.host)
+        || (headers.contains_key("sec-fetch-site")
+            && !matches!(one(headers, "sec-fetch-site"), Some("same-origin" | "none")))
+        || ((req.method() == Method::POST || headers.contains_key("origin"))
+            && one(headers, "origin") != Some(&app.origin))
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if req.method() == Method::POST {
+        let form = one(headers, "content-type")
+            .and_then(|s| s.split(';').next())
+            .is_some_and(|s| {
+                s.trim()
+                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+            });
+        if !form || headers.contains_key("content-encoding") {
+            return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        }
+        if one(headers, "content-length")
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_some_and(|len| len > BODY_LIMIT as u64)
+        {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+    } else if req.method() != Method::GET {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    Ok(())
+}
+
+async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
+    let bootstrap = req.uri().path().starts_with("/bootstrap/");
+    let mut response = match check_request(&app, &req) {
+        Err(status) => status.into_response(),
+        Ok(()) => next.run(req).await,
+    };
+    for (name, value) in [
+        ("cache-control", "no-store"),
+        (
+            "referrer-policy",
+            if bootstrap {
+                "no-referrer"
+            } else {
+                "same-origin"
+            },
+        ),
+        ("x-frame-options", "DENY"),
+        ("x-content-type-options", "nosniff"),
+        ("cross-origin-resource-policy", "same-origin"),
+        (
+            "content-security-policy",
+            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        ),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+    }
+    response
+}
+
+async fn bootstrap(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(code): Path<String>,
+) -> Response {
+    let accepted = app
+        .bootstrap
+        .lock()
+        .ok()
+        .and_then(|mut slot| {
+            slot.take_if(|(at, expected)| {
+                at.elapsed() < BOOT_WINDOW && matches_secret(expected, &code)
+            })
+        })
+        .is_some();
+    if accepted {
+        app.sign_in(&headers, true)
+    } else {
+        Redirect::to("/").into_response()
+    }
+}
+
+async fn form(req: Request) -> Result<HashMap<String, String>, StatusCode> {
+    let Form(Fields(fields)) = tokio::time::timeout(
+        Duration::from_secs(20),
+        Form::<Fields>::from_request(req, &()),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map_err(|err| err.status())?;
+    Ok(fields)
+}
+
+async fn login(
+    State(app): State<App>,
+    headers: HeaderMap,
+    req: Request,
+) -> Result<Response, StatusCode> {
+    let fields = form(req).await?;
+    let token = fields.get("token").map_or("", |s| s.trim());
+    let admin = matches_secret(&app.admin, token);
+    let viewer = matches_secret(&app.viewer, token);
+    if !admin && !viewer {
+        return Ok((
+            StatusCode::UNAUTHORIZED,
+            Html(workspace::login(
+                "Invalid token. Use a token from the current server window.",
+            )),
+        )
+            .into_response());
+    }
+    Ok(app.sign_in(&headers, admin))
+}
+
+async fn page(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(Fields(fields)): Query<Fields>,
+) -> Response {
+    let Some(session) = app.lookup(&headers) else {
+        return Html(workspace::login("")).into_response();
+    };
+    handle(app, session, fields, false).await
+}
+
+async fn action(
+    State(app): State<App>,
+    headers: HeaderMap,
+    req: Request,
+) -> Result<Response, StatusCode> {
+    let Some(session) = app.lookup(&headers) else {
+        return Ok((
+            StatusCode::UNAUTHORIZED,
+            Html(workspace::login("Session expired. Sign in again.")),
+        )
+            .into_response());
+    };
+    let fields = form(req).await?;
+    Ok(handle(app, session, fields, true).await)
+}
+
+impl Active {
+    fn change(&mut self, app: &Server, name: &str, create: bool) -> Result<(), String> {
+        let next = secret()?;
+        let db = if !create && name == app.catalog.primary {
+            app.db.clone()
+        } else {
+            app.catalog.select(name, create)?
+        };
+        self.db = db;
+        self.name = name.into();
+        // A form from another tab must never be applied to this database.
+        self.csrf = next;
+        self.workspace.reset_for_database(name, create);
+        Ok(())
+    }
+}
+
+async fn handle(
+    app: App,
+    session: Arc<Session>,
+    fields: HashMap<String, String>,
+    post: bool,
+) -> Response {
+    let Ok(slot) = app.slots.clone().try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "All query workers are busy. Try again shortly.",
+        )
+            .into_response();
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let mut state = session.state.lock().ok()?;
+        if post {
+            if !fields
+                .get("csrf")
+                .is_some_and(|s| matches_secret(&state.csrf, s))
+            {
+                return Some(Err((
+                    StatusCode::FORBIDDEN,
+                    "This page is out of date. Reload the workspace to continue.",
+                )
+                    .into_response()));
+            }
+            match fields.get("action").map(String::as_str) {
+                Some("logout") => {
+                    app.sessions
+                        .lock()
+                        .ok()?
+                        .retain(|_, (_, s)| !Arc::ptr_eq(s, &session));
+                    return Some(Err(app.set_cookie("")));
+                }
+                Some(action @ ("database_create" | "database_open")) => {
+                    if !session.admin {
+                        return Some(Err(StatusCode::FORBIDDEN.into_response()));
+                    }
+                    let name = fields.get("database").map_or("", String::as_str);
+                    if let Err(e) = state.change(&app, name, action == "database_create") {
+                        state.workspace.report_error(e);
+                    }
+                    return Some(Ok(Reply::Redirect));
+                }
+                _ => {}
+            }
+        } else {
+            let mut list = vec![app.catalog.primary.clone()];
+            if session.admin {
+                match app.catalog.names() {
+                    Ok(names) => list.extend(names),
+                    Err(e) => state.workspace.report_error(e),
+                }
+            }
+            let name = state.name.clone();
+            state.workspace.catalog(name, list);
+        }
+        let Active {
+            db,
+            workspace,
+            csrf,
+            ..
+        } = &mut *state;
+        Some(Ok(workspace.handle(db, session.admin, csrf, &fields, post)))
+    })
+    .await;
+    match result {
+        Ok(Some(Err(response))) => response,
+        Ok(Some(Ok(Reply::Html(page)))) => Html(page).into_response(),
+        Ok(Some(Ok(Reply::Redirect))) => Redirect::to("/").into_response(),
+        Ok(Some(Ok(Reply::Csv(data)))) => (
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"OxiginDB.csv\"",
+                ),
+            ],
+            data,
+        )
+            .into_response(),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Workspace unavailable. Check changes before retrying.",
+        )
+            .into_response(),
+    }
+}
+
+fn router(app: App) -> Router {
+    Router::new()
+        .route("/", get(page).post(action))
+        .route("/login", post(login).layer(DefaultBodyLimit::max(4096)))
+        .route("/bootstrap/{code}", get(bootstrap))
+        .route(
+            "/style.css",
+            get(async || {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    workspace::CSS,
+                )
+            }),
+        )
+        .route(
+            "/ui.js",
+            get(async || {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    workspace::JS,
+                )
+            }),
+        )
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
+        .layer(middleware::from_fn_with_state(app.clone(), guard))
+        .with_state(app)
+}
+
+async fn run() -> Result<(), String> {
+    let mut path = None;
+    let mut port = 7433;
+    let mut open = true;
+    let mut args = env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--help" | "-h") => {
+                println!("OxiginDB Web {RELEASE}\n{HELP}");
+                return Ok(());
+            }
+            Some("--version" | "-V") => {
+                println!("OxiginDB Web {RELEASE}");
+                return Ok(());
+            }
+            Some("--no-open") => open = false,
+            Some("--db") => path = Some(PathBuf::from(args.next().ok_or(HELP)?)),
+            Some("--port") => {
+                port = args
+                    .next()
+                    .and_then(|s| s.to_str()?.parse().ok())
+                    .ok_or(HELP)?
+            }
+            _ => return Err(HELP.into()),
+        }
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .await
+        .map_err(|e| format!("Cannot listen on 127.0.0.1:{port} ({e}). Choose another --port."))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let default = path.is_none();
+    let path = match path {
+        Some(path) => path,
+        None => {
+            let exe = env::current_exe().map_err(|e| e.to_string())?;
+            let dir = exe
+                .parent()
+                .ok_or("Cannot locate executable directory.")?
+                .join("Daten");
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("Cannot create {} ({e})", dir.display()))?;
+            dir.join("Web.oxdb")
+        }
+    };
+    let db = if default && !path.try_exists().map_err(|e| e.to_string())? {
+        let db = Database::create(&path)?;
+        workspace::seed(&db)?;
+        db
+    } else if default {
+        Database::open_existing(&path)?
+    } else {
+        Database::open(&path)?
+    };
+    let bootstrap = open.then(secret).transpose()?;
+    let app = Server::new(db, &path, port, bootstrap.clone())?;
+    println!(
+        "OxiginDB Web {RELEASE}\nWorkspace       {}/\nDatabase        {}\n\nKeep these tokens private. They change after restart.\nAdmin token:  {}\nViewer token: {}\n\nPress Ctrl+C to stop the server.",
+        app.origin,
+        path.display(),
+        app.admin,
+        app.viewer
+    );
+    if let Some(code) = bootstrap {
+        let url = format!("{}/bootstrap/{code}", app.origin);
+        tokio::task::spawn_blocking(move || {
+            if webbrowser::open(&url).is_err() {
+                eprintln!("Open the address above and enter your token.");
+            }
+        });
+    }
+    axum::serve(listener, router(app))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("OxiginWeb: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+    };
+
+    async fn start() -> App {
+        start_with_path(std::path::Path::new("memory.oxdb")).await
+    }
+
+    async fn start_with_path(path: &std::path::Path) -> App {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let app = Server::new(
+            Database::memory(),
+            path,
+            listener.local_addr().unwrap().port(),
+            Some("once".into()),
+        )
+        .unwrap();
+        let routes = router(app.clone());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        app
+    }
+
+    async fn send(app: &Server, path: &str, cookie: &str, body: Option<&str>) -> String {
+        let mut socket = TcpStream::connect(&app.host).await.unwrap();
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let data = body.unwrap_or_default();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nOrigin: {}\r\nCookie: {cookie}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+            app.host,
+            app.origin,
+            data.len()
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        socket.read_to_end(&mut raw).await.unwrap();
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
+    fn cookie(raw: &str) -> &str {
+        assert!(raw.starts_with("HTTP/1.1 303"));
+        assert!(raw.contains("HttpOnly; SameSite=Strict; Path=/"));
+        raw.lines()
+            .find_map(|s| s.strip_prefix("set-cookie: "))
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+    }
+
+    fn session(app: &Server, cookie: &str) -> Arc<Session> {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, cookie.parse().unwrap());
+        app.lookup(&headers).unwrap()
+    }
+
+    #[tokio::test]
+    async fn database_creation_is_persistent_session_scoped_and_admin_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = start_with_path(&dir.path().join("Main.oxdb")).await;
+        app.db.execute("CREATE TABLE old_data (id INT)").unwrap();
+        assert!(send(&app, "/", "", None).await.contains(RELEASE));
+        let admin = send(&app, "/bootstrap/once", "", None).await;
+        let viewer = send(&app, "/login", "", Some(&format!("token={}", app.viewer))).await;
+        let (a, v) = (cookie(&admin), cookie(&viewer));
+        let csrf = |id: &str| session(&app, id).state.lock().unwrap().csrf.clone();
+        let before = csrf(a);
+        let admin_home = send(&app, "/", a, None).await;
+        assert!(admin_home.contains(RELEASE) && admin_home.contains("New database"));
+        let viewer_home = send(&app, "/", v, None).await;
+        assert!(viewer_home.contains(RELEASE) && !viewer_home.contains("New database"));
+        for action in ["database_create", "database_open"] {
+            let body = format!("csrf={}&action={action}&database=Example", csrf(v));
+            assert!(
+                send(&app, "/", v, Some(&body))
+                    .await
+                    .starts_with("HTTP/1.1 403")
+            );
+        }
+        assert!(app.catalog.names().unwrap().is_empty());
+        let body = format!("csrf={before}&action=database_create&database=Example");
+        assert!(
+            send(&app, "/", a, Some(&body))
+                .await
+                .starts_with("HTTP/1.1 303")
+        );
+        let new_page = send(&app, "/", a, None).await;
+        assert!(
+            new_page.contains("Created Example") && new_page.contains("Create your first table")
+        );
+        assert!(!new_page.contains("old_data"));
+        assert!(send(&app, "/", v, None).await.contains("old_data"));
+        let stale = format!("csrf={before}&action=commit&sql=CREATE+TABLE+wrong(id+INT)");
+        assert!(
+            send(&app, "/", a, Some(&stale))
+                .await
+                .starts_with("HTTP/1.1 403")
+        );
+        let create = format!(
+            "csrf={}&action=commit&sql=CREATE+TABLE+in_example(id+INT)",
+            csrf(a)
+        );
+        assert!(
+            send(&app, "/", a, Some(&create))
+                .await
+                .starts_with("HTTP/1.1 303")
+        );
+        let dup = format!("csrf={}&action=database_create&database=example", csrf(a));
+        send(&app, "/", a, Some(&dup)).await;
+        assert!(send(&app, "/", a, None).await.contains("already exists"));
+        for name in ["Main", "Example"] {
+            let body = format!("csrf={}&action=database_open&database={name}", csrf(a));
+            assert!(
+                send(&app, "/", a, Some(&body))
+                    .await
+                    .starts_with("HTTP/1.1 303")
+            );
+            let state = session(&app, a);
+            let state = state.state.lock().unwrap();
+            let s = state.db.schema().unwrap();
+            assert_eq!(s.tables.len(), 1);
+            assert_eq!(
+                s.tables[0].name,
+                if name == "Main" {
+                    "old_data"
+                } else {
+                    "in_example"
+                }
+            );
+        }
+        app.sessions.lock().unwrap().clear();
+    }
+
+    #[tokio::test]
+    async fn bootstrap_is_single_use_and_redirects_without_credentials() {
+        let app = start().await;
+        let response = send(&app, "/bootstrap/once", "", None).await;
+        let id = cookie(&response);
+        assert!(session(&app, id).admin);
+        assert!(response.contains("location: /\r\n"));
+        assert!(response.contains("referrer-policy: no-referrer"));
+        assert!(!response.contains(&app.admin) && !response.contains("once"));
+        let second = send(&app, "/bootstrap/once", "", None).await;
+        assert!(!second.contains("set-cookie:"));
+        let page = send(&app, "/", id, None).await;
+        assert!(page.contains("cache-control: no-store"));
+        assert!(page.contains("script-src 'self';"));
+        assert!(page.contains(&session(&app, id).state.lock().unwrap().csrf));
+        assert!(!page.contains(&app.admin) && !page.contains(&app.viewer));
+    }
+
+    #[tokio::test]
+    async fn login_csrf_session_isolation_and_logout() {
+        let app = start().await;
+        let bad = send(&app, "/login", "", Some("token=wrong")).await;
+        assert!(bad.starts_with("HTTP/1.1 401"));
+        let viewer = send(&app, "/login", "", Some(&format!("token={}", app.viewer))).await;
+        let admin = send(&app, "/login", "", Some(&format!("token={}", app.admin))).await;
+        let view = session(&app, cookie(&viewer));
+        let edit = session(&app, cookie(&admin));
+        assert!(edit.admin && !view.admin);
+        let logout = format!("action=logout&csrf={}", edit.state.lock().unwrap().csrf);
+        let wrong = send(&app, "/", cookie(&viewer), Some(&logout)).await;
+        assert!(wrong.starts_with("HTTP/1.1 403"));
+        let dup = send(
+            &app,
+            "/",
+            cookie(&admin),
+            Some(&format!("{logout}&action=logout")),
+        )
+        .await;
+        assert!(dup.starts_with("HTTP/1.1 422"));
+        let signed_out = send(&app, "/", cookie(&admin), Some(&logout)).await;
+        assert!(signed_out.contains("Max-Age=0"));
+        let stale = send(&app, "/", cookie(&admin), Some(&logout)).await;
+        assert!(stale.starts_with("HTTP/1.1 401"));
+        assert_eq!(app.sessions.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_sessions_and_oversize_login_forms_are_rejected() {
+        let app = start().await;
+        let large = send(
+            &app,
+            "/login",
+            "",
+            Some(&format!("token={}", "a".repeat(4096))),
+        )
+        .await;
+        assert!(large.starts_with("HTTP/1.1 413"));
+        let response = send(&app, "/bootstrap/once", "", None).await;
+        let id = cookie(&response);
+        let csrf = session(&app, id).state.lock().unwrap().csrf.clone();
+        let key = id.split_once('=').unwrap().1;
+        app.sessions.lock().unwrap().get_mut(key).unwrap().0 = Instant::now();
+        let body = format!("csrf={csrf}&action=logout");
+        let expired = send(&app, "/", id, Some(&body)).await;
+        assert!(expired.starts_with("HTTP/1.1 401"));
+        assert!(app.sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn role_checked_before_sql_and_csv_is_attachment() {
+        let app = start().await;
+        for (token, admin) in [(&app.viewer, false), (&app.admin, true)] {
+            let response = send(&app, "/login", "", Some(&format!("token={token}"))).await;
+            let id = cookie(&response);
+            let csrf = session(&app, id).state.lock().unwrap().csrf.clone();
+            let sql =
+                format!("action=commit&csrf={csrf}&sql=SHOW+TABLES%3B+CREATE+TABLE+t(id+INT)");
+            let post = send(&app, "/", id, Some(&sql)).await;
+            assert!(post.starts_with("HTTP/1.1 303"));
+            assert_eq!(app.db.schema().unwrap().tables.len(), usize::from(admin));
+            let download = send(&app, "/", id, Some(&format!("action=export&csrf={csrf}"))).await;
+            assert!(download.contains("content-disposition: attachment;"));
+            assert!(download.contains("content-type: text/csv"));
+        }
+    }
+
+    #[test]
+    fn requests_require_exact_host_same_origin_and_form_encoding() {
+        let app = Server::new(
+            Database::memory(),
+            std::path::Path::new("memory.oxdb"),
+            7433,
+            None,
+        )
+        .unwrap();
+        let request = || {
+            Request::builder()
+                .method("POST")
+                .header("host", &app.host)
+                .header("origin", &app.origin)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        assert!(check_request(&app, &request()).is_ok());
+        for (key, value, status) in [
+            ("host", "untrusted.invalid", StatusCode::FORBIDDEN),
+            ("origin", "http://127.0.0.1:8080", StatusCode::FORBIDDEN),
+            ("origin", "null", StatusCode::FORBIDDEN),
+            ("sec-fetch-site", "cross-site", StatusCode::FORBIDDEN),
+            (
+                "content-type",
+                "application/json",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            ("content-length", "8388609", StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let mut req = request();
+            req.headers_mut().insert(key, value.parse().unwrap());
+            assert_eq!(check_request(&app, &req), Err(status));
+        }
+        let mut req = request();
+        req.headers_mut().remove("origin");
+        assert_eq!(check_request(&app, &req), Err(StatusCode::FORBIDDEN));
+    }
+}

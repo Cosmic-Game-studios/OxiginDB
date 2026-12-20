@@ -1,0 +1,29 @@
+# Rust build products and release packages
+/target/
+*.exe
+*.pdb
+*.zip
+*.tar.gz
+*.rlib
+
+# Local workspaces, database files and snapshots
+/Daten/
+*.oxdb
+*.oxdb.*
+*.databases/
+*.db
+*.db-*
+*.bak
+*.log
+
+# Local credentials and machine settings
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+/.cargo/credentials*
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

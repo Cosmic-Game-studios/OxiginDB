@@ -1,0 +1,108 @@
+# OxiginDB console · v0.1.0 · Pre-Preview
+
+Open PowerShell in the folder containing `oxigindb.exe`. Use `--version` or `-V` to check the release. The interactive console and local server also display the release at startup.
+
+## Create your first database
+
+The `create` command creates a new, empty database and exits. If the path already exists, even as an empty file, the command fails and leaves the file untouched.
+
+```powershell
+.\oxigindb.exe --version
+.\oxigindb.exe create cinema.oxdb
+.\oxigindb.exe --db cinema.oxdb
+```
+
+To experiment without saving anything, start an in-memory database instead. Its contents disappear when you quit.
+
+```powershell
+.\oxigindb.exe --memory
+```
+
+Paste the following SQL into the console. A semicolon ends each entry. After `BEGIN;`, the console waits for `COMMIT;` or `ROLLBACK;` before sending the whole transaction.
+
+```sql
+BEGIN;
+CREATE TABLE movies (id INTEGER PRIMARY KEY, title TEXT NOT NULL, year INTEGER);
+INSERT INTO movies VALUES (1, 'Northern Lights', 2025), (2, 'North Sea', 2026);
+COMMIT;
+
+SELECT title, year FROM movies ORDER BY year DESC;
+EXPLAIN SELECT * FROM movies WHERE id = 1;
+```
+
+### Console commands
+
+Type these commands at the interactive prompt without a semicolon.
+
+| Command | Effect |
+|---|---|
+| `.version` | Show the console release. |
+| `.tables` | List the tables in the current database. |
+| `.create "my shop.oxdb"` | Create a database and switch to it. An existing file is never overwritten. |
+| `.open cinema.oxdb` | Switch to an existing database. A missing file stays missing. |
+| `.reset` | Discard pending input. |
+| `.help` | Display command help. |
+| `.exit` | Close the console. |
+
+`.create` and `.open` work in a local console with no pending SQL. If a switch fails, the current database stays open. If an in-memory database contains any tables, use a separate console for the new file to keep your in-memory work.
+
+## Working with files
+
+Set the database path with `--db`. OxiginDB creates the file if needed. The default is `oxigin.oxdb` in the working directory. Only one process can open a database file at a time. Close it in the interactive console, Studio or Web before running the following commands.
+
+```powershell
+.\oxigindb.exe --db cinema.oxdb --sql "CREATE TABLE IF NOT EXISTS movies (id INTEGER PRIMARY KEY, title TEXT NOT NULL, year INTEGER)"
+.\oxigindb.exe --db cinema.oxdb --sql "SHOW TABLES" --json
+"DESCRIBE movies" | .\oxigindb.exe --db cinema.oxdb
+```
+
+Use `--file script.sql` to run a UTF-8 script. Without `--sql` or `--file`, the console reads piped input until EOF. Each script, pipe or single `--sql` invocation runs as one transaction. If a SQL statement fails, OxiginDB rolls back the entire batch. The console displays the last result.
+
+Table output truncates fields over 64 characters. Use `--json` to write the complete result as one JSON line to standard output. Scripts and piped queries run without startup banners. Errors go to standard error. A failed non-interactive invocation exits with code 1.
+
+For automation, `create shop.oxdb --json` returns the new path in `created` and the release in `release`. Use `--version --json` to read `product` and `release` without opening a database.
+
+## Local server for multiple clients
+
+Start the server in a separate PowerShell window. You can omit the port to use the default.
+
+```powershell
+.\oxigindb.exe serve --db cinema.oxdb --port 7432
+```
+
+The server generates a new session token at startup. Copy its `$env:OXIGIN_TOKEN` command into a second PowerShell window. Keep this token private. It grants full read and write access to the database.
+
+```powershell
+.\oxigindb.exe connect --port 7432 --sql "SHOW TABLES" --json
+.\oxigindb.exe connect --port 7432
+```
+
+Press Ctrl+C to stop the server. Restarting it replaces the token. Use `Remove-Item Env:OXIGIN_TOKEN` to clear the variable in the client window.
+
+The server is designed for trusted local development. It listens on `127.0.0.1` only. It has no TLS, user roles or server identity verification. Avoid port forwarding. Send the token only to your own running server on the correct port. OxiginDB uses a custom protocol.
+
+## Client protocol
+
+Send one UTF-8 JSON line ending in LF per TCP connection. Encode a line break **inside the SQL string** as `\n`. Replace the placeholder with the 64 hexadecimal characters shown by the server.
+
+```json
+{"token":"<session token>","sql":"SHOW TABLES"}
+```
+
+The server returns one line and closes the connection. An empty database produces this response.
+
+```json
+{"columns":["table_name","rows","columns","indexes"],"rows":[],"affected":0,"plan":"SHOW TABLES"}
+```
+
+Each entry in `rows` is an array in column order. SQL values become JSON numbers, strings, booleans or `null`. If the last statement changed data, `affected` gives the number of records it changed. Errors produce an object with an `error` string.
+
+| Limit | Value |
+|---|---|
+| Concurrent connections | 16 |
+| Request including LF | 4 MiB |
+| Response including LF | 16 MiB |
+| Server timeout per read or write | 10 seconds |
+| Client timeout per read | 60 seconds |
+
+These limits apply to network transfers. SQL execution has no separate time or memory limit. Use `LIMIT` to keep large results manageable. If the connection drops, a timeout occurs or a response exceeds the size limit, changes may already be committed. Check the data before retrying.

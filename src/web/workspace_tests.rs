@@ -1,0 +1,348 @@
+//! Exercise the same POST, redirect and GET flow as the web UI in memory.
+use super::{Database, Fields, Reply, Workspace};
+use oxigindb::Value::{Int, Real, Text};
+use serde_json::json;
+
+struct Session<'a> {
+    db: &'a Database,
+    admin: bool,
+    state: Workspace,
+}
+
+impl<'a> Session<'a> {
+    fn new(db: &'a Database, admin: bool) -> Self {
+        Self {
+            db,
+            admin,
+            state: Workspace::new(),
+        }
+    }
+
+    fn submit(&mut self, action: &str, values: &[(&str, &str)]) -> Reply {
+        let mut fields = Fields::from([("action".into(), action.into())]);
+        fields.extend(values.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())));
+        self.state
+            .handle(self.db, self.admin, "test-token", &fields, true)
+    }
+
+    fn post(&mut self, action: &str, values: &[(&str, &str)]) -> Result<(), String> {
+        assert!(
+            matches!(self.submit(action, values), Reply::Redirect),
+            "Expected redirect for {action}"
+        );
+        match &self.state.issue {
+            Some(msg) => Err(msg.clone()),
+            None => Ok(()),
+        }
+    }
+
+    fn html(&mut self, page: &str) -> String {
+        let mut fields = Fields::new();
+        if !page.is_empty() {
+            fields.insert("page".into(), page.into());
+        }
+        match self
+            .state
+            .handle(self.db, self.admin, "test-token", &fields, false)
+        {
+            Reply::Html(body) => body,
+            _ => panic!("Expected an HTML response"),
+        }
+    }
+}
+
+#[test]
+fn admin_preview_rolls_back_and_only_apply_commits() {
+    let db = Database::memory();
+    let mut admin = Session::new(&db, true);
+    let batch = [(
+        "sql",
+        "CREATE TABLE items (id INT PRIMARY KEY); INSERT INTO items VALUES (1); SELECT * FROM items; -- note",
+    )];
+    assert!(admin.post("run", &batch).is_err());
+    admin.post("preview", &batch).unwrap();
+    assert!(db.schema().unwrap().tables.is_empty());
+    admin.post("commit", &batch).unwrap();
+    assert_eq!(admin.state.tabs[0].data.rows, vec![vec![Int(1)]]);
+    let bad = "INSERT INTO items VALUES (2); INSERT INTO items VALUES (1)";
+    assert!(admin.post("commit", &[("sql", bad)]).is_err());
+    assert_eq!(
+        db.execute("SELECT id FROM items").unwrap().rows,
+        vec![vec![Int(1)]]
+    );
+    assert!(!admin.state.history[0].ok);
+    assert!(admin.state.tabs[0].data.rows.is_empty());
+    admin.post("history", &[("id", "0")]).unwrap();
+    assert_eq!(admin.state.tabs[admin.state.current].sql, bad);
+    assert!(!admin.state.tabs[admin.state.current].executed);
+}
+
+#[test]
+fn viewer_can_query_and_explain_but_cannot_write_in_a_mixed_batch() {
+    let db = Database::memory();
+    db.execute("CREATE TABLE t(id INT PRIMARY KEY); INSERT INTO t VALUES (1)")
+        .unwrap();
+    let mut viewer = Session::new(&db, false);
+    let query = "SELECT id FROM t WHERE id=1";
+    viewer.post("run", &[("sql", query)]).unwrap();
+    assert_eq!(viewer.state.tabs[0].data.rows, vec![vec![Int(1)]]);
+    assert!(viewer.state.tabs[0].plan.is_some());
+    viewer.post("explain", &[("sql", query)]).unwrap();
+    assert_eq!(
+        viewer.state.tabs[0].data.columns,
+        ["Step", "Operation", "Details"]
+    );
+    viewer
+        .post(
+            "run",
+            &[("sql", "SHOW TABLES; DESCRIBE t; SELECT * FROM t")],
+        )
+        .unwrap();
+    let mixed = "SELECT * FROM t; /* another statement */ DELETE FROM t; SHOW TABLES;";
+    for action in ["run", "preview", "commit", "explain"] {
+        let err = viewer.post(action, &[("sql", mixed)]).unwrap_err();
+        assert!(err.contains("Viewer"), "{err}");
+        assert!(!viewer.state.tabs[0].executed);
+        assert!(viewer.state.tabs[0].data.rows.is_empty());
+    }
+    assert!(viewer.post("command", &[("command", mixed)]).is_err());
+    assert_eq!(db.execute(query).unwrap().rows, vec![vec![Int(1)]]);
+}
+
+#[test]
+fn sql_drafts_survive_tab_switches_without_executing_or_leaking_to_another_session() {
+    let db = Database::memory();
+    let mut admin = Session::new(&db, true);
+    admin
+        .post(
+            "draft",
+            &[("sql", "CREATE TABLE private_draft\r\n(id INT);")],
+        )
+        .unwrap();
+    admin.post("new", &[]).unwrap();
+    admin.post("tab:0", &[("sql", "SHOW TABLES")]).unwrap();
+    assert_eq!(admin.state.current, 0);
+    assert_eq!(
+        admin.state.tabs[0].sql,
+        "CREATE TABLE private_draft\n(id INT);"
+    );
+    assert_eq!(admin.state.tabs[1].sql, "SHOW TABLES");
+    assert!(db.schema().unwrap().tables.is_empty());
+    assert!(admin.html("").contains("private_draft"));
+    let mut viewer = Session::new(&db, false);
+    assert!(!viewer.html("").contains("private_draft"));
+}
+
+#[test]
+fn viewer_cannot_change_documents_keys_or_import_data() {
+    let db = Database::memory();
+    db.kv_set("k", "original", None).unwrap();
+    db.doc_put("profiles", "p", &json!({"n":1})).unwrap();
+    let mut viewer = Session::new(&db, false);
+    let fields = [
+        ("key", "k"),
+        ("value", "changed"),
+        ("name", "blocked"),
+        ("csv", "a\n1"),
+        ("id", "p"),
+        ("body", "{}"),
+    ];
+    for action in [
+        "set_key",
+        "delete_key",
+        "purge",
+        "put_doc",
+        "delete_doc",
+        "import",
+    ] {
+        let err = viewer.post(action, &fields).unwrap_err();
+        assert!(err.contains("Admin"), "{action}: {err}");
+    }
+    assert_eq!(db.kv_get("k").unwrap().unwrap().value, "original");
+    assert_eq!(
+        db.doc_get("profiles", "p").unwrap().unwrap().document,
+        json!({"n":1})
+    );
+    assert!(db.execute("SELECT * FROM blocked").is_err());
+}
+
+#[test]
+fn document_draft_survives_invalid_json_then_can_be_saved_edited_and_deleted() {
+    let db = Database::memory();
+    let mut admin = Session::new(&db, true);
+    admin.html("documents");
+    admin
+        .post("collection", &[("collection", "notes")])
+        .unwrap();
+    let draft = r#"{"title":"<draft>","count":"#;
+    assert!(
+        admin
+            .post("put_doc", &[("id", "doc-7"), ("body", draft)])
+            .is_err()
+    );
+    assert_eq!(admin.state.editor_doc, Some(("doc-7".into(), draft.into())));
+    assert!(db.doc_get("notes", "doc-7").unwrap().is_none());
+    let html = admin.html("");
+    assert!(html.contains("doc-7") && html.contains("&lt;draft&gt;"));
+    assert!(!html.contains("<draft>"));
+    let body = json!({"title":"<draft>","count":3});
+    admin
+        .post("put_doc", &[("id", "doc-7"), ("body", &body.to_string())])
+        .unwrap();
+    assert!(admin.state.editor_doc.is_none());
+    assert_eq!(
+        db.doc_get("notes", "doc-7").unwrap().unwrap().document,
+        body
+    );
+    admin
+        .post("doc_filter", &[("path", "count"), ("value", "3")])
+        .unwrap();
+    assert_eq!(admin.state.doc_filter, Some(("count".into(), json!(3))));
+    admin.post("edit_doc", &[("id", "doc-7")]).unwrap();
+    let (id, editor) = admin.state.editor_doc.as_ref().unwrap();
+    assert_eq!(id, "doc-7");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(editor).unwrap(),
+        body
+    );
+    admin.post("delete_doc", &[("id", "doc-7")]).unwrap();
+    assert!(admin.state.editor_doc.is_none());
+    assert!(db.doc_get("notes", "doc-7").unwrap().is_none());
+}
+
+#[test]
+fn key_actions_validate_ttl_filter_prefix_and_delete() {
+    let db = Database::memory();
+    let mut admin = Session::new(&db, true);
+    admin
+        .post(
+            "set_key",
+            &[("key", "app:mode"), ("value", "compact"), ("ttl", "3600")],
+        )
+        .unwrap();
+    admin
+        .post("set_key", &[("key", "other"), ("value", "hidden-value")])
+        .unwrap();
+    for bad in ["0", "-1", "bad"] {
+        assert!(
+            admin
+                .post(
+                    "set_key",
+                    &[("key", "app:mode"), ("value", "broken"), ("ttl", bad)]
+                )
+                .is_err()
+        );
+    }
+    let entry = db.kv_get("app:mode").unwrap().unwrap();
+    assert_eq!(entry.value, "compact");
+    assert!(entry.expires_at_ms.is_some());
+    let mut viewer = Session::new(&db, false);
+    viewer.post("list_keys", &[("prefix", "app:")]).unwrap();
+    let html = viewer.html("keys");
+    assert!(html.contains("app:mode") && !html.contains("hidden-value"));
+    admin.post("purge", &[]).unwrap();
+    assert!(db.kv_get("app:mode").unwrap().is_some());
+    admin.post("delete_key", &[("key", "app:mode")]).unwrap();
+    assert!(db.kv_get("app:mode").unwrap().is_none());
+}
+
+#[test]
+fn csv_draft_recovers_after_a_bad_record_and_viewer_can_profile_new_table() {
+    let db = Database::memory();
+    let mut admin = Session::new(&db, true);
+    admin.html("import");
+    let name = "CAF\u{c9}";
+    let draft = "item,qty\n<draft>";
+    assert!(
+        admin
+            .post("import", &[("name", name), ("csv", draft)])
+            .is_err()
+    );
+    assert_eq!(admin.state.draft_csv, Some((name.into(), draft.into())));
+    assert!(db.schema().unwrap().tables.is_empty());
+    let html = admin.html("");
+    assert!(html.contains("item,qty") && html.contains("&lt;draft&gt;"));
+    assert!(!html.contains("<draft>"));
+    admin
+        .post(
+            "import",
+            &[("name", name), ("csv", "item,qty\npen,2\npad,4\nbox,")],
+        )
+        .unwrap();
+    assert!(admin.state.draft_csv.is_none());
+    assert_eq!(admin.state.table, "caf\u{e9}");
+    assert_eq!(admin.state.page, "explorer");
+    let mut viewer = Session::new(&db, false);
+    viewer
+        .post("profile", &[("name", &admin.state.table)])
+        .unwrap();
+    assert_eq!(viewer.state.page, "analytics");
+    let profile = viewer.state.profile.as_ref().unwrap();
+    assert_eq!(
+        profile.rows[1],
+        vec![
+            Text("qty".into()),
+            Text("INTEGER".into()),
+            Int(2),
+            Int(1),
+            Int(2),
+            Int(4),
+            Real(3.0.into()),
+            Int(2)
+        ]
+    );
+}
+
+#[test]
+fn escaped_names_and_cells_render_as_text_after_opening_a_table() {
+    let db = Database::memory();
+    let table = r#"stock"<marker>&"#;
+    db.execute(
+        r#"CREATE TABLE "stock""<marker>&" ("<field>" TEXT);
+                INSERT INTO "stock""<marker>&" VALUES ('<entry>')"#,
+    )
+    .unwrap();
+    let mut viewer = Session::new(&db, false);
+    viewer.post("open", &[("name", table)]).unwrap();
+    let html = viewer.html("");
+    for name in ["marker", "field", "entry"] {
+        assert!(!html.contains(&format!("<{name}>")));
+        assert!(
+            html.contains(&format!("&lt;{name}&gt;")),
+            "Missing escaped {name}"
+        );
+    }
+    assert!(html.contains("&gt;&amp;"));
+}
+
+#[test]
+fn export_quotes_headers_multiline_values_and_nulls_in_filtered_sort_order() {
+    let db = Database::memory();
+    db.execute(
+        "CREATE TABLE t (id INT, label TEXT, category TEXT);
+                INSERT INTO t VALUES (3,'A, \"B\"\nC','keep'), (2,'omit','skip'), (1,NULL,'KEEP')",
+    )
+    .unwrap();
+    let mut viewer = Session::new(&db, false);
+    viewer
+        .post(
+            "run",
+            &[("sql", r#"SELECT id, label AS "label""s", category FROM t"#)],
+        )
+        .unwrap();
+    viewer.post("filter", &[("filter", "Keep")]).unwrap();
+    viewer.post("sort", &[("i", "0")]).unwrap();
+    // Export must reflect the displayed result without rerunning the query.
+    db.execute("DELETE FROM t").unwrap();
+    let Reply::Csv(csv) = viewer.submit("export", &[]) else {
+        panic!("Expected CSV")
+    };
+    assert_eq!(
+        csv,
+        concat!(
+            "\"id\",\"label\"\"s\",\"category\"\r\n",
+            "\"1\",\"\",\"KEEP\"\r\n",
+            "\"3\",\"A, \"\"B\"\"\nC\",\"keep\"\r\n"
+        )
+    );
+}
