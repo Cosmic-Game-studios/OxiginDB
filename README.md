@@ -10,10 +10,18 @@
 
 **OxiginDB** stores SQL tables, JSON documents and expiring key-value pairs in one local file. Explore an order history in your browser, chart sales in the desktop app or embed the same engine directly in a Rust program.
 
-[![OxiginDB Web showing a join between orders and customers with the query result underneath](docs/Web-demo.png)](WEB.md)
+> [!WARNING]
+> **Pre-Preview · Before alpha.** Expect bugs, including possible incorrect query results or data loss. There is no stable release yet. Use disposable test data only. The file format may change, and the database must fit in memory.
 
-> [!IMPORTANT]
-> This is a pre-alpha release for experiments with sample data. Keep independent backups. The on-disk format may change, and the database must fit in memory.
+## Will development continue?
+
+**I will keep developing OxiginDB only if there is clear community interest.** Maintaining a database takes time and money. I publish my projects early to find out who would actually use them. If OxiginDB gets too little attention or feedback to justify that work, I will stop development. I cannot promise future releases or ongoing support.
+
+If OxiginDB would help you, **[tell me what you would use it for](https://github.com/Cosmic-Game-studios/OxiginDB/issues/new?template=use_case.yml)**. A concrete example is especially helpful. Stars, reactions to existing issues, bug reports and pull requests also help me gauge interest.
+
+— [Cosmic-Game-studios](https://github.com/Cosmic-Game-studios), creator and maintainer
+
+[![OxiginDB Web showing a join between orders and customers with the query result underneath](docs/Web-demo.png)](WEB.md)
 
 ## Start here
 
@@ -65,6 +73,18 @@ To keep the readings, create a file and run the same example against it. The fir
 ```
 
 Look for **Index Seek** in the plan. Open `rooms.oxdb` with **Open** in Studio to inspect the table. To start fresh in the browser, choose **New database** as Admin and enter a name without the extension.
+
+## Performance in the Pre-Preview
+
+OxiginDB already handles **2.58 million primary-key lookups per second** in our four-reader test on 100,000 rows. That figure is the median of three local runs with the data in memory. An indexed sensor filter took **17.4 µs** compared with **806.6 µs** for a full scan of the same OxiginDB table.
+
+These [measurements and reproduction steps](BENCHMARK.md) cover specific workloads. They do not establish a general speed advantage over other databases.
+
+## Why Rust?
+
+I chose Rust primarily for **memory safety**. A query may read thousands of rows while another thread waits to change the table. Rust’s [ownership and borrowing rules](https://doc.rust-lang.org/book/ch04-02-references-and-borrowing.html) prevent safe code from using references after the underlying data has been freed. OxiginDB uses a [read-write lock](src/lib.rs) so readers can share the database while a writer needs exclusive access.
+
+These safeguards still leave room for mistakes in query planning, transaction handling and recovery. That is why this build is a Pre-Preview.
 
 ## Build from source
 

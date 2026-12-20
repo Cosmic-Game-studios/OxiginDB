@@ -1,0 +1,28 @@
+name: Share a use case
+description: Tell the maintainer what you want to do with OxiginDB and why it matters.
+title: "[Use case] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This feedback helps me decide whether to continue maintaining OxiginDB.
+        You can share an idea even if you have not tried the Pre-Preview yet.
+        Please leave out private data, tokens, and database files.
+  - type: textarea
+    id: use-case
+    attributes:
+      label: What would you use OxiginDB for?
+      description: A couple of sentences about the problem you want to solve are enough.
+      placeholder: I want to keep sensor readings on a laptop and explore them offline in the web UI.
+    validations:
+      required: true
+  - type: textarea
+    id: experience
+    attributes:
+      label: What worked for you, or what is missing?
+      description: If you tried the preview, mention your operating system and which interface you used.
+  - type: textarea
+    id: involvement
+    attributes:
+      label: Would you like to help test or contribute?
+      description: Optional. Sharing your use case is already helpful.
