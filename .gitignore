@@ -1,5 +1,6 @@
 # Rust build products and release packages
 /target/
+/benchmarks/sqlite/target/
 *.exe
 *.pdb
 *.zip

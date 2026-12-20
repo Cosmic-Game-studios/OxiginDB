@@ -78,7 +78,14 @@ Look for **Index Seek** in the plan. Open `rooms.oxdb` with **Open** in Studio t
 
 OxiginDB already handles **2.58 million primary-key lookups per second** in our four-reader test on 100,000 rows. That figure is the median of three local runs with the data in memory. An indexed sensor filter took **17.4 µs** compared with **806.6 µs** for a full scan of the same OxiginDB table.
 
-These [measurements and reproduction steps](BENCHMARK.md) cover specific workloads. They do not establish a general speed advantage over other databases.
+In a separate **in-memory comparison with SQLite 3.54.1**, OxiginDB was **3.6× faster at indexed counts**. SQLite was **3.7× faster at primary-key lookups**. Both tests used prepared statements and one reader.
+
+| Prepared query on 100,000 rows | OxiginDB | SQLite |
+| --- | ---: | ---: |
+| Count readings for one sensor | **0.397 µs** | 1.437 µs |
+| Fetch one reading by primary key | 0.780 µs | **0.211 µs** |
+
+These are medians of eight batch averages on one machine. They do not establish a general speed advantage over other databases. See the [complete comparison and raw data](benchmarks/sqlite/README.md) and [OxiginDB benchmark methodology](BENCHMARK.md).
 
 ## Why Rust?
 

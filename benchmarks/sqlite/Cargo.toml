@@ -1,0 +1,10 @@
+[package]
+name = "oxigindb-sqlite-comparison"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+oxigindb = { path = "../..", default-features = false }
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+tempfile = "3"
