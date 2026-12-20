@@ -133,7 +133,7 @@ pub fn show(
     let names = &result.columns;
     let mut text = None;
     let mut numbers = Vec::new();
-    for col in 0..names.len() {
+    for (col, _) in names.iter().enumerate() {
         let kind = order
             .iter()
             .map(|i| &result.rows[*i][col])
