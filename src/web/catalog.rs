@@ -33,17 +33,16 @@ pub enum Selection {
     CreatePaged(usize),
 }
 
-// An import must reserve its case-folded name throughout the copy, without
-// holding the catalog lock while waiting for the source or writing pages.
+// Long-running background work reserves only its case-folded name.
 enum Handle {
     Open(Weak<Database>),
-    Copying(Weak<()>),
+    Busy(Weak<()>),
 }
 impl Handle {
     fn live(&self) -> bool {
         match self {
             Self::Open(db) => db.strong_count() > 0,
-            Self::Copying(lease) => lease.strong_count() > 0,
+            Self::Busy(lease) => lease.strong_count() > 0,
         }
     }
 }
@@ -70,7 +69,7 @@ impl PartialEq for Generation {
     }
 }
 
-fn validate(name: &str) -> Result<(), String> {
+pub(super) fn validate(name: &str) -> Result<(), String> {
     let valid = !name.is_empty()
         && name.chars().count() <= 48
         && name.starts_with(|c: char| c.is_alphanumeric())
@@ -102,7 +101,7 @@ fn link(metadata: &fs::Metadata) -> bool {
     metadata.is_symlink()
 }
 
-fn folder_exists(path: &Path) -> Result<bool, String> {
+pub(super) fn folder_exists(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(m) if !link(&m) && m.is_dir() => Ok(true),
         Ok(_) => Err("The database directory is not a regular folder.".into()),
@@ -303,12 +302,25 @@ impl Catalog {
             self.available(&key, &handles)?;
             self.ensure_folder()?;
             self.invalidate(name);
-            handles.insert(key, Handle::Copying(Arc::downgrade(&lease)));
+            handles.insert(key, Handle::Busy(Arc::downgrade(&lease)));
         }
         copy(&self.folder.join(format!("{name}.oxdb")))
     }
 
     pub fn select(&self, name: &str, selection: Selection) -> Result<Arc<Database>, String> {
+        self.select_inner(name, selection, false)
+    }
+
+    pub fn for_backup(&self, name: &str) -> Result<Arc<Database>, String> {
+        self.select_inner(name, Selection::Open, true)
+    }
+
+    fn select_inner(
+        &self,
+        name: &str,
+        selection: Selection,
+        background: bool,
+    ) -> Result<Arc<Database>, String> {
         validate(name)?;
         let key = name.to_lowercase();
         let mut handles = self.handles()?;
@@ -323,13 +335,26 @@ impl Catalog {
                         return Ok(db);
                     }
                 }
-                Some(Handle::Copying(_)) => {
-                    return Err("This database is still being imported.".into());
+                Some(Handle::Busy(_)) => {
+                    return Err(
+                        "This database is being opened or imported. Try again shortly.".into(),
+                    );
                 }
                 None => {}
             }
         }
         let path = self.folder.join(format!("{name}.oxdb"));
+        if background {
+            // Opening an inactive Classic database can replay a large log.
+            // Keep unrelated sessions and migrations free to use the catalog.
+            let lease = Arc::new(());
+            handles.insert(key.clone(), Handle::Busy(Arc::downgrade(&lease)));
+            drop(handles);
+            let db = Arc::new(Database::open_existing(&path)?);
+            self.handles()?
+                .insert(key, Handle::Open(Arc::downgrade(&db)));
+            return Ok(db);
+        }
         let db = Arc::new(match selection {
             Selection::CreateClassic => Database::create(&path)?,
             Selection::CreatePaged(mib) => Database::create_paged(&path, mib * MIB)?,

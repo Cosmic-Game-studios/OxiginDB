@@ -1,0 +1,8 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    # Disable version PRs. Dependabot security updates have a separate limit.
+    open-pull-requests-limit: 0

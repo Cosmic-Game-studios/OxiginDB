@@ -60,7 +60,7 @@ impl Disk {
             if let Some(c) = self.catalogs.find(bytes) {
                 c
             } else {
-                let c = Arc::new(serde_json::from_slice(bytes).map_err(err)?);
+                let c = Arc::new(Catalog::decode(bytes)?);
                 self.catalogs.save(bytes, &c);
                 c
             }

@@ -1,7 +1,7 @@
 //! Console and standalone client. All database work goes through the library.
 mod net;
 
-use oxigindb::{Database, QueryResult, RELEASE, Value, model::Statement, parser};
+use oxigindb::{Database, QueryResult, RELEASE, Value, model::Statement, parser, vault};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::{
@@ -10,6 +10,7 @@ use std::{
     process::ExitCode,
     time::Instant,
 };
+use zeroize::Zeroizing;
 
 const HELP: &str = r#"
 
@@ -17,9 +18,14 @@ const HELP: &str = r#"
   oxigindb create-paged FILE [CACHE_MIB] [--json]
   oxigindb migrate-paged SOURCE DEST [CACHE_MIB] [--json]
   oxigindb info FILE [--cache-mib N] [--json]   Alias: status
+  oxigindb verify FILE [--json]        Check an existing, closed database
+  oxigindb backup SOURCE.oxdb NEW.oxbak [--json]
+  oxigindb verify-backup SOURCE.oxbak [--json]
+  oxigindb restore SOURCE.oxbak NEW.oxdb [--json]
   oxigindb [--db FILE [--cache-mib N] | --memory] [--sql SQL | --file FILE] [--json]
   oxigindb serve [--db FILE [--cache-mib N]] [--port PORT]
   oxigindb connect [--port PORT] [--sql SQL | --file FILE] [--json]
+  oxigindb --generate-token [--json]   Print a new secret for local TCP access
   oxigindb --version                  Show the release (short form -V)
   oxigindb --help                     Show this help (short form -h)
 
@@ -38,9 +44,14 @@ Creation and migration require a new destination. migrate-paged copies
 an existing Classic database to a separate Paged file. Cache sizes are
 whole MiB from 1 to 1024 (default 16). Use --cache-mib for Paged only.
 
+Backups are encrypted. Restore creates a new, unencrypted database.
+Use the hidden passphrase prompt or supply OXIGIN_BACKUP_PASSPHRASE
+through a secret manager. Never put a passphrase in command arguments.
+
 The default database is oxigin.oxdb in the working directory.
 The server listens on 127.0.0.1. The default port is 7432.
-Set OXIGIN_TOKEN to the server session token before using connect.
+Set OXIGIN_TCP_READ_TOKEN before serve. Optionally add a distinct
+OXIGIN_TCP_WRITE_TOKEN. Set OXIGIN_TOKEN for connect to the intended token.
 
   oxigindb create shop.oxdb
   oxigindb --db shop.oxdb --sql "SHOW TABLES"
@@ -64,6 +75,10 @@ enum Mode {
     Create,
     CreatePaged,
     MigratePaged,
+    Backup,
+    Restore,
+    VerifyBackup,
+    Verify,
     Info,
     Serve,
     Connect,
@@ -74,6 +89,10 @@ fn command(name: &str) -> Option<Mode> {
         "create" => Some(Mode::Create),
         "create-paged" => Some(Mode::CreatePaged),
         "migrate-paged" => Some(Mode::MigratePaged),
+        "backup" => Some(Mode::Backup),
+        "restore" => Some(Mode::Restore),
+        "verify-backup" => Some(Mode::VerifyBackup),
+        "verify" => Some(Mode::Verify),
         "info" | "status" => Some(Mode::Info),
         "serve" => Some(Mode::Serve),
         "connect" => Some(Mode::Connect),
@@ -117,6 +136,10 @@ fn options(args: Vec<String>) -> Result<Options, String> {
             Some("Usage: oxigindb migrate-paged SOURCE DEST [CACHE_MIB] [--json]")
         }
         Mode::Info => Some("Usage: oxigindb info FILE [--cache-mib N] [--json]"),
+        Mode::Backup => Some("Usage: oxigindb backup SOURCE.oxdb NEW.oxbak [--json]"),
+        Mode::Restore => Some("Usage: oxigindb restore SOURCE.oxbak NEW.oxdb [--json]"),
+        Mode::VerifyBackup => Some("Usage: oxigindb verify-backup SOURCE.oxbak [--json]"),
+        Mode::Verify => Some("Usage: oxigindb verify FILE [--json]"),
         _ => None,
     };
     let mut port = None;
@@ -144,7 +167,17 @@ fn options(args: Vec<String>) -> Result<Options, String> {
         };
         match flag.as_str() {
             "--json" if mode != Mode::Serve => json = true,
-            "--cache-mib" if cache.is_none() && !matches!(mode, Mode::Connect | Mode::Create) => {
+            "--cache-mib"
+                if cache.is_none()
+                    && matches!(
+                        mode,
+                        Mode::CreatePaged
+                            | Mode::MigratePaged
+                            | Mode::Local
+                            | Mode::Serve
+                            | Mode::Info
+                    ) =>
+            {
                 cache = Some(cache_size(&next()?)?);
             }
             "--db" if db.is_none() && matches!(mode, Mode::Local | Mode::Serve) => {
@@ -173,7 +206,9 @@ fn options(args: Vec<String>) -> Result<Options, String> {
                 if path.trim().is_empty() || path.starts_with('-') {
                     return Err(usage.into());
                 }
-                if mode == Mode::MigratePaged && source.is_none() {
+                if matches!(mode, Mode::MigratePaged | Mode::Backup | Mode::Restore)
+                    && source.is_none()
+                {
                     source = Some(path.to_owned());
                 } else if db.is_none() {
                     db = Some(Some(path.to_owned()));
@@ -485,6 +520,7 @@ impl Target {
             _ => Database::open_existing(path)?,
         };
         *current = Some(path.to_owned());
+        report_recovery(db)?;
         eprintln!("Using {}. Type .tables to list tables.", printable(path));
         Ok(())
     }
@@ -555,7 +591,92 @@ fn repl(mut target: Target, json: bool) -> Result<(), String> {
     }
 }
 
+fn report_recovery(db: &Database) -> Result<(), String> {
+    if let Some(path) = db.recovered_tail()? {
+        eprintln!(
+            "Recovered the last complete transaction. The incomplete log tail was saved at '{}'.",
+            printable(&path.display().to_string())
+        );
+    }
+    Ok(())
+}
+
+fn backup_passphrase(confirm: bool) -> Result<Zeroizing<String>, String> {
+    match env::var("OXIGIN_BACKUP_PASSPHRASE") {
+        Ok(value) => {
+            let value = Zeroizing::new(value);
+            vault::check_passphrase(value.as_bytes())?;
+            return Ok(value);
+        }
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err("OXIGIN_BACKUP_PASSPHRASE must be UTF-8.".into());
+        }
+        Err(env::VarError::NotPresent) => {}
+    }
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Err("Use an interactive terminal or configure OXIGIN_BACKUP_PASSPHRASE through a secret manager.".into());
+    }
+    let prompt = |message: &str| {
+        rpassword::prompt_password(message)
+            .map(Zeroizing::new)
+            .map_err(|_| "Could not read the backup passphrase securely.")
+    };
+    let value = prompt("Backup passphrase (hidden) > ")?;
+    vault::check_passphrase(value.as_bytes())?;
+    if confirm && prompt("Confirm passphrase (hidden) > ")? != value {
+        return Err("Passphrases do not match.".into());
+    }
+    Ok(value)
+}
+
+fn maintenance(opts: Options) -> Result<(), String> {
+    let path = opts.path.as_deref().ok_or("Missing file name.")?;
+    let (key, description) = match opts.mode {
+        Mode::Verify => {
+            Database::verify_file(path)?;
+            ("verified", "Verified database")
+        }
+        Mode::VerifyBackup => {
+            let password = backup_passphrase(false)?;
+            vault::verify(path, password.as_bytes())?;
+            ("verified", "Verified encrypted backup and database")
+        }
+        Mode::Backup => {
+            let source = opts.source.as_deref().ok_or("Missing source database.")?;
+            let password = backup_passphrase(true)?;
+            // A normal Classic open can recover a torn final transaction.
+            // Require a clean source before opening it for a manual backup.
+            Database::verify_file(source)?;
+            let db = Database::open_existing(source)?;
+            vault::backup(&db, path, password.as_bytes())?;
+            ("created", "Created encrypted backup")
+        }
+        Mode::Restore => {
+            let source = opts.source.as_deref().ok_or("Missing encrypted backup.")?;
+            let password = backup_passphrase(false)?;
+            vault::restore(source, path, password.as_bytes())?;
+            ("created", "Restored verified, unencrypted database")
+        }
+        _ => unreachable!(),
+    };
+    if opts.json {
+        println!("{}", serde_json::json!({(key):path, "release":RELEASE}));
+    } else {
+        println!(
+            "OxiginDB {RELEASE}  ·  {description} '{}'.",
+            printable(path)
+        );
+    }
+    Ok(())
+}
+
 fn run(opts: Options) -> Result<(), String> {
+    if matches!(
+        opts.mode,
+        Mode::Backup | Mode::Restore | Mode::Verify | Mode::VerifyBackup
+    ) {
+        return maintenance(opts);
+    }
     if matches!(opts.mode, Mode::CreatePaged | Mode::MigratePaged) {
         let path = opts.path.as_deref().ok_or("Missing destination.")?;
         let cache = opts.cache.unwrap_or(DEFAULT_CACHE);
@@ -629,7 +750,7 @@ fn run(opts: Options) -> Result<(), String> {
         return info(&open()?, opts.path.as_deref(), opts.json);
     }
     if opts.mode == Mode::Serve {
-        return net::serve(opts.port, open()?);
+        return net::serve(opts.port, open);
     }
     let input = match opts.input {
         Some(Input::Sql(s)) => Some(s),
@@ -648,8 +769,12 @@ fn run(opts: Options) -> Result<(), String> {
     let target = if opts.mode == Mode::Connect {
         Target::Server(net::Client::new(opts.port)?)
     } else {
+        let db = open()?;
+        if input.is_none() {
+            report_recovery(&db)?;
+        }
         Target::Local {
-            db: Box::new(open()?),
+            db: Box::new(db),
             path: opts.path,
         }
     };
@@ -668,8 +793,32 @@ fn report(error: &str, json: bool) {
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(feature = "updates", windows, target_arch = "x86_64", not(test)))]
+    oxigindb::updates::start();
     let args: Vec<_> = env::args().skip(1).collect();
     let json = args.iter().any(|s| s == "--json");
+    if args
+        .iter()
+        .filter(|s| *s != "--json")
+        .map(String::as_str)
+        .eq(["--generate-token"])
+        && args.len() <= 2
+    {
+        return match net::generate_token() {
+            Ok(token) => {
+                if json {
+                    println!("{}", serde_json::json!({"token":token}));
+                } else {
+                    println!("{token}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                report(&error, json);
+                ExitCode::FAILURE
+            }
+        };
+    }
     let first = args.iter().find(|s| *s != "--json").map(String::as_str);
     let flag = match args.as_slice() {
         [cmd, opt] if command(cmd).is_some() => Some(opt.as_str()),
@@ -733,6 +882,15 @@ mod tests {
             "create a --memory",
             "create a --sql b",
             "create a --port 8080",
+            "backup",
+            "backup source",
+            "backup source target unexpected",
+            "backup source target --password value",
+            "restore src target --cache-mib 1",
+            "restore src target --sql query",
+            "restore src --db dest",
+            "verify-backup src --memory",
+            "verify src target",
         ] {
             assert!(options(args.split_whitespace().map(str::to_owned).collect()).is_err());
         }

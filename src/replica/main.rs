@@ -1,6 +1,6 @@
 //! One-shot replication between Paged files. Transport and authentication
 //! belong to the caller. Never mix progress messages into the data stream.
-use oxigindb::{Database, RELEASE};
+use oxigindb::{Database, RELEASE, private_file};
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -9,7 +9,6 @@ use std::{
     path::Path,
     process::ExitCode,
 };
-use tempfile::NamedTempFile;
 
 const HELP: &str = r#"
   OxiginReplica enable PATH
@@ -52,7 +51,7 @@ fn send_file(db: &Database, after: Option<&str>, file: &Path) -> Result<String, 
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let temp = NamedTempFile::new_in(dir)
+    let temp = private_file::tempfile_in(dir)
         .map_err(|e| format!("Cannot create a temporary output file ({e})"))?;
     let end = db.send_replica(after, BufWriter::new(temp.as_file()))?;
     temp.as_file()
@@ -128,6 +127,8 @@ fn run(args: &[OsString]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(feature = "updates", windows, target_arch = "x86_64", not(test)))]
+    oxigindb::updates::start();
     match run(&env::args_os().skip(1).collect::<Vec<_>>()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

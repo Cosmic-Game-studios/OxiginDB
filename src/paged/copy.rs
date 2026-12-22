@@ -1,5 +1,4 @@
 use super::*;
-use tempfile::NamedTempFile;
 
 impl Database {
     /// Copy a consistent view to a new Paged file. Publication never replaces
@@ -14,13 +13,14 @@ impl Database {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let temp = NamedTempFile::new_in(parent).map_err(err)?;
+        let temp = crate::private_file::tempfile_in(parent).map_err(err)?;
         let copy = file::initialize(temp.reopen().map_err(err)?, cache_bytes)?;
         let target = copy.disk.as_ref().unwrap();
         if let Some(source) = &self.disk {
             source.read(|tx| {
                 // Copy through a single read snapshot. Keys, page positions and
                 // the saved cache setting are independent of the source file.
+                tx.verify()?;
                 let layout = tx.layout()?;
                 for (name, t) in &layout.tables {
                     let mut sink = Sink::new(target, name, t)?;
@@ -45,9 +45,7 @@ impl Database {
         let disk = copy.disk.unwrap();
         disk.db.close().map_err(err)?;
         drop(disk.metadata);
-        let reopened = Self::open_paged(temp.path(), cache_bytes)?;
-        reopened.schema()?;
-        drop(reopened);
+        Self::verify_file(temp.path()).map_err(|e| format!("Snapshot verification failed. {e}"))?;
         temp.persist_noclobber(path).map_err(err)?;
         #[cfg(unix)]
         File::open(parent).and_then(|d| d.sync_all()).map_err(err)?;

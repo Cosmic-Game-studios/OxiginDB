@@ -11,7 +11,7 @@ const PAGE: u64 = 4096;
 type Io<T> = Result<T, BackendError>;
 
 #[derive(Debug)]
-struct Pages(FileBackend);
+struct Pages(FileBackend, bool);
 fn offset(n: u64) -> Io<u64> {
     n.checked_add(PAGE)
         .ok_or_else(|| BackendError::Io(std::io::Error::other("File offset out of range")))
@@ -28,9 +28,13 @@ fn lock_bounds(a: Bound<u64>, b: Bound<u64>) -> (Bound<u64>, Bound<u64>) {
 }
 impl StorageBackend for Pages {
     fn len(&self) -> Io<u64> {
+        // create_with_backend permits an empty store. Only the handle that
+        // created the outer header may initialize one, even across a race
+        // with external truncation between detection and redb's open lock.
         self.0
             .len()?
             .checked_sub(PAGE)
+            .filter(|&n| self.1 || n >= PAGE)
             .ok_or_else(|| BackendError::Io(std::io::Error::other("Truncated database")))
     }
     fn read(&self, pos: u64, out: &mut [u8]) -> Io<()> {
@@ -91,13 +95,29 @@ fn config(mut f: &File) -> Db<Option<usize>> {
         return Ok(None);
     }
     f.read_exact(&mut bytes[12..]).map_err(err)?;
+    let len = f.metadata().map_err(err)?.len();
     if crc32fast::hash(&bytes[..20]).to_le_bytes() != bytes[20..]
-        || f.metadata().map_err(err)?.len() < 2 * PAGE
+        || len < 2 * PAGE
+        || !len.is_multiple_of(PAGE)
     {
         return Err("Invalid or truncated OxiginDB Paged header.".into());
     }
     let n = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
     check(usize::try_from(n).map_err(err)?).map(Some)
+}
+pub(crate) fn is_paged_file(file: &File) -> Db<bool> {
+    Ok(config(file)?.is_some())
+}
+pub(crate) fn verify_file(file: File) -> Db<()> {
+    // Unlike a normal writer open, the offline check must never repair
+    // allocator state or fall back to an older transaction.
+    let db = redb::Database::builder()
+        .set_cache_size(8 * 1024 * 1024)
+        .set_check_integrity_on_open(true)
+        .open_read_only_with_backend(Pages(FileBackend::new(file), false))
+        .map_err(err)?;
+    let r = db.begin_read().map_err(err)?;
+    Tx::new(Map::Reader(r.open_table(DATA).map_err(err)?))?.verify()
 }
 pub(crate) fn detect(path: &Path) -> Db<bool> {
     match File::open(path) {
@@ -129,9 +149,10 @@ fn make(file: File, cache: usize, init: bool) -> Db<Database> {
     let mut builder = redb::Database::builder();
     builder
         .set_concurrency_mode(redb::ConcurrencyMode::MultiWriter)
+        .set_check_integrity_on_open(!init)
         .set_cache_size(check(cache)?);
     let db = builder
-        .create_with_backend(Pages(FileBackend::new(file)))
+        .create_with_backend(Pages(FileBackend::new(file), init))
         .map_err(err)?;
     if init {
         let w = db.begin_write().map_err(err)?;
@@ -150,7 +171,7 @@ fn make(file: File, cache: usize, init: bool) -> Db<Database> {
         catalogs: Default::default(),
         readers: Default::default(),
     };
-    disk.read(|_| Ok(()))?;
+    disk.read(|tx| tx.compiled().map(|_| ()))?;
     Ok(Database {
         disk: Some(disk),
         ..Database::memory()
@@ -183,13 +204,20 @@ impl Database {
     /// Reserve a new Paged database. Existing files are never overwritten.
     pub fn create_paged(path: impl AsRef<Path>, cache_bytes: usize) -> Db<Self> {
         check(cache_bytes)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path.as_ref())
-            .map_err(err)?;
-        initialize(file, cache_bytes)
+        let path = path.as_ref();
+        let file = crate::private_file::create_new(path).map_err(err)?;
+        let db = initialize(file, cache_bytes)?;
+        #[cfg(unix)]
+        {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            File::open(parent).and_then(|d| d.sync_all()).map_err(|e| {
+                format!("Paged database created, but syncing its directory failed ({e}).")
+            })?;
+        }
+        Ok(db)
     }
     /// Override this handle's page cache without changing the saved default.
     pub fn open_paged(path: impl AsRef<Path>, cache_bytes: usize) -> Db<Self> {

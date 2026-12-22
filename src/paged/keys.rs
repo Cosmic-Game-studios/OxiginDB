@@ -467,7 +467,7 @@ fn page_does_not_fetch_or_decode_outside_its_window() -> Db<()> {
         // The hole left by DELETE forces the sparse table cursor. Decode
         // would fail on either of the two deliberately invalid payloads.
         for id in [0, 4] {
-            tx.data.put(&row_key(root, id), &[])?;
+            tx.data.insert(&row_key(root, id), &[])?;
         }
         page(&tx, None, false)?;
         assert!(tx.visit("t", None, false, |_, _| Ok(true)).is_err());

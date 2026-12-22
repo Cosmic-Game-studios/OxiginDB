@@ -214,7 +214,7 @@ pub fn login(error: &str) -> String {
         format!(r#"<p class="error">{}</p>"#, h(error))
     };
     format!(
-        r#"{HEAD}Sign in · OxiginDB {RELEASE}</title></head><body class="login"><main>{}<div class="panel"><div class="symbol">{}</div><h1>Connect to your workspace</h1><p>Enter the Admin or Viewer token shown in the OxiginWeb console on this computer.</p>{alert}<form action="/login" method="post"><label for="token">Session token</label><input id="token" type="password" placeholder="Paste your token" name="token" required autocomplete="off" autofocus><button class="btn primary">Connect {}</button></form></div><div class="local"><i></i> Local server &nbsp;·&nbsp; 127.0.0.1</div></main></body></html>"#,
+        r#"{HEAD}Sign in · OxiginDB {RELEASE}</title></head><body class="login"><main>{}<div class="panel"><div class="symbol">{}</div><h1>Connect to your workspace</h1><p>Enter the Admin or Viewer token for this OxiginWeb server.</p>{alert}<form action="/login" method="post"><label for="token">Session token</label><input id="token" type="password" placeholder="Paste your token" name="token" required autocomplete="off" autofocus><button class="btn primary">Connect {}</button></form></div><div class="local"><i></i> Local server &nbsp;·&nbsp; 127.0.0.1</div></main></body></html>"#,
         brand(),
         icon("shield"),
         icon("next")

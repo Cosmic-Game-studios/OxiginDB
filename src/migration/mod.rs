@@ -340,16 +340,17 @@ pub fn migrate(source: Source, expected: &Plan, path: impl AsRef<Path>) -> Resul
         .map_err(|_| "Cannot create a private migration directory.")?;
     let temp = tempfile::TempPath::try_from_path(dir.path().join("target.oxdb"))
         .map_err(|_| "Cannot prepare migration destination.")?;
-    let spool = tempfile::tempfile_in(dir.path())
-        .map_err(|_| "Cannot create migration verification data.")?;
+    // The verification stream holds a second plaintext copy of every value.
+    // Remove its name before writing any rows. The handle remains usable on
+    // Unix and on Windows (where private files allow shared deletion).
+    let (spool, spool_path) = crate::private_file::tempfile_in(dir.path())
+        .map_err(|_| "Cannot create migration verification data.")?
+        .into_parts();
+    spool_path
+        .close()
+        .map_err(|_| "Cannot protect temporary verification data.")?;
     let db = Database::create_paged(&temp, CACHE)
         .map_err(|_| "Cannot create the temporary Paged database.")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|_| "Cannot secure temporary database permissions.")?;
-    }
     let (spool, counts) = populate(source, expected, &db, spool)?;
     drop(db);
     let reopened =

@@ -20,6 +20,13 @@ const STALE: &str = "Replica cursor mismatch. Check the source and the follower 
 const GAP: &str = "Incomplete replication history. Start a new follower from a snapshot.";
 
 impl Peer {
+    pub(super) fn validate(&self) -> Db<()> {
+        if self.revision == FULL || self.floor > self.revision || (self.follower && self.floor != 0)
+        {
+            return Err("Invalid Paged replication cursor.".into());
+        }
+        Ok(())
+    }
     fn cursor(&self) -> String {
         format!("{:032x}:{}", u128::from_be_bytes(self.id), self.revision)
     }
@@ -63,6 +70,24 @@ fn serialize(stmt: &Statement) -> Db<Vec<u8>> {
     Ok(bytes)
 }
 impl Tx<'_> {
+    pub(super) fn verify_history(&self) -> Db<u128> {
+        let Some(p) = &self.catalog.peer else {
+            return Ok(0);
+        };
+        if p.follower {
+            return Ok(0);
+        }
+        let mut entries = u128::from(p.revision - p.floor);
+        self.history(p.floor + 1, p.revision, |data| {
+            if data.len() > MAX || !wal::valid_mutation(&serde_json::from_slice(data).map_err(err)?)
+            {
+                return Err("Invalid Paged replication history.".into());
+            }
+            entries += 1;
+            Ok(())
+        })?;
+        Ok(entries)
+    }
     fn peer(&self) -> Db<&Peer> {
         self.catalog
             .peer
@@ -85,7 +110,8 @@ impl Tx<'_> {
             .recorded
             .checked_add(1)
             .ok_or("Transaction too large.")?;
-        self.data.put(&entry(seq, self.recorded), &serialize(stmt)?)
+        self.data
+            .insert(&entry(seq, self.recorded), &serialize(stmt)?)
     }
     pub(super) fn finish_log(&mut self) -> Db<()> {
         if self.recorded == 0 {
@@ -93,7 +119,7 @@ impl Tx<'_> {
         }
         let seq = self.peer()?.next()?;
         self.data
-            .put(&entry(seq, 0), &self.recorded.to_be_bytes())?;
+            .insert(&entry(seq, 0), &self.recorded.to_be_bytes())?;
         self.catalog.peer.as_mut().unwrap().revision = seq;
         self.recorded = 0;
         Ok(())

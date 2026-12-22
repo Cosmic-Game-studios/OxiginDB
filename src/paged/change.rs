@@ -114,7 +114,7 @@ impl Tx<'_> {
                 Some(n) => format!("Duplicate value for unique index '{n}'."),
             });
         }
-        self.data.put(&posting(i.root, v, id), &[])
+        self.data.insert(&posting(i.root, v, id), &[])
     }
     pub(super) fn insert(
         &mut self,
@@ -136,7 +136,7 @@ impl Tx<'_> {
                 self.add_posting(i, &values[i.col], id)?;
             }
             encode(&values, &mut bytes)?;
-            self.data.put(&row_key(r.root, id), &bytes)?;
+            self.data.insert(&row_key(r.root, id), &bytes)?;
             r.account(&values, 1);
             r.count += 1;
         }

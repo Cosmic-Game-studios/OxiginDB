@@ -1,0 +1,54 @@
+name: Verified security patches
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  merge:
+    if: >-
+      github.repository == 'Cosmic-Game-studios/OxiginDB' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/cargo/') &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+    steps:
+      # For workflow_run, github.sha belongs to the default branch. Never
+      # check out the PR, consume its artifacts, or restore a build cache.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Cargo.lock
+            /tools/dependabot_patch.py
+            /tools/security_patch_pr.py
+      - name: Verify the tested commit, advisory and lockfile before squashing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/security_patch_pr.py
+
+  release:
+    needs: merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      # A merge made by GITHUB_TOKEN does not trigger a push workflow.
+      - name: Request fresh verification and release on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run security-release.yml --ref main --repo "$GITHUB_REPOSITORY"

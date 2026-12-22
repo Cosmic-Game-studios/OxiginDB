@@ -30,9 +30,11 @@ Send exactly one `Authorization` header with the scheme `Bearer`, a space and th
 
 Each key grants access to one database. Switching databases in Web leaves existing keys bound to their original database. Use `GET /status` to confirm the binding. **Read** includes every table accessible through SQL. **Write** additionally permits changes, including destructive SQL, without an interactive confirmation.
 
-Use **Agents & API** on the issuing database to revoke a key. Keys created there expire when the Web process stops. The server accepts up to 64 active keys across databases.
+Under **Agents & API**, choose a lifetime of 1 hour, 24 hours (default) or 7 days. The key list shows remaining minutes at page load. Requests do not extend a key's lifetime. Keys created here expire at that deadline or when Web stops, whichever comes first. Use **Revoke** on the issuing database to end access earlier. Signing out of Web leaves API keys active. The server accepts up to 64 active keys across databases.
 
-For unattended startup, use `OxiginWeb --generate-key` to generate one key and exit. Protect the output. Supply separate, distinct keys to the Web process using `OXIGIN_API_KEY` for read access and `OXIGIN_WRITE_KEY` for write access. Both are optional and apply only to the initial database. Remove or rotate the environment value before restarting Web to keep a revoked startup key from being registered again.
+For unattended startup, use `OxiginWeb --generate-key` to generate one key and exit. Protect the output. Supply separate, distinct keys to the Web process using `OXIGIN_API_KEY` for read access and `OXIGIN_WRITE_KEY` for write access. Both are optional and apply only to the initial database. Each launch registers configured keys for seven days. Remove or rotate the environment value before restarting Web to keep a revoked or expired startup key from being registered again. The in-memory key registry stores SHA-256 digests of these random keys. Protect the original launch environment.
+
+Use `OxiginWeb --no-open --no-token-log` to start without an automatic browser login or console role tokens. To allow manual sign-in, supply distinct browser credentials as described in [Web session settings](WEB.md#choose-who-can-make-changes). Never reuse an API key as a browser credential. API URLs reject query parameters. An existing operation may finish after key revocation or expiry.
 
 ## Operations
 
@@ -131,7 +133,7 @@ API errors use the shape `{"error":"A valid bearer key is required."}`. Branch o
 | HTTP status | Meaning and recovery |
 |---|---|
 | 400 | Remove the query string or GET body. |
-| 401 | The key is missing, invalid or revoked. Check the single bearer header. The response includes `WWW-Authenticate: Bearer`. |
+| 401 | The key is missing, invalid, expired or revoked. Check its lifetime and the single bearer header. The response includes `WWW-Authenticate: Bearer`. |
 | 403 | Check the exact loopback host and port, the origin if sent, and the key's write permission. Cross-site requests are blocked. |
 | 404 | Check the operation path under `/api/v1/`. |
 | 405 | Use the method listed for the operation. |

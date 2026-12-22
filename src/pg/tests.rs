@@ -49,7 +49,11 @@ async fn connect(server: &Arc<Server>) -> TcpStream {
         .unwrap();
     socket.set_nodelay(true).unwrap();
     let (stream, _) = listener.accept().await.unwrap();
-    tokio::spawn(wire::serve(stream, server.clone()));
+    tokio::spawn(wire::serve(
+        stream,
+        server.clone(),
+        tokio::time::Instant::now(),
+    ));
     socket
 }
 
@@ -115,6 +119,10 @@ async fn reject_bad_authentication_and_malformed_startup() {
         ),
         ("user\0viewer\0database\0oxigindb\0", "08P01"),
         (
+            "user\0viewer\0database\0oxigindb\0application_name\0a\0application_name\0b\0\0",
+            "08P01",
+        ),
+        (
             "user\0viewer\0database\0oxigindb\0client_encoding\0LATIN1\0\0",
             "22023",
         ),
@@ -123,6 +131,24 @@ async fn reject_bad_authentication_and_malformed_startup() {
         send(&mut c, 0, format!("\0\x03\0\0{fields}").as_bytes()).await;
         error(&mut c, code).await;
     }
+}
+
+#[tokio::test]
+async fn invalid_negotiation_and_control_frames_fail_before_execution() {
+    let s = server();
+    let mut c = connect(&s).await;
+    send(&mut c, 0, &80877103u32.to_be_bytes()).await;
+    assert_eq!(c.read_u8().await.unwrap(), b'N');
+    send(&mut c, 0, &80877103u32.to_be_bytes()).await;
+    error(&mut c, "08P01").await;
+
+    let mut c = connect(&s).await;
+    login(&mut c, "writer", WRITER).await;
+    // A Sync message has no body. It is rejected at the header alone.
+    c.write_all(b"S\0\0\0\x05").await.unwrap();
+    error(&mut c, "08P01").await;
+    assert_eq!(c.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(s.db.execute("SELECT id FROM notes").unwrap().rows.len(), 1);
 }
 
 #[tokio::test]

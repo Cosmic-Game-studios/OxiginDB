@@ -11,7 +11,7 @@ OxiginDB is a Rust library with two persistent formats. [Paged](../PAGED.md) kee
 | [Studio](../src/studio/main.rs) | The native egui application owns a database handle and runs queries on a worker thread. |
 | [Web](../src/web/main.rs) | An Axum server listens on IPv4 loopback, by default on port 7433. Each browser session has a [workspace](../src/web/workspace.rs) and a selected database. The [catalog](../src/web/catalog.rs) lets sessions share open databases by name. |
 
-The [HTTP API](../API.md) shares Web's open database handles. Each key pins one database until revocation or shutdown. The [MCP process](../src/mcp/main.rs) maps stdio requests to those loopback endpoints. The separate [MySQL bridge](../MYSQL.md) opens a single external connection for metadata or confirmed maintenance.
+The [HTTP API](../API.md) shares Web's open database handles. Each key pins one database until expiry, revocation or shutdown. The [MCP process](../src/mcp/main.rs) maps stdio requests to those loopback endpoints. The separate [MySQL bridge](../MYSQL.md) opens a single external connection for metadata or confirmed maintenance.
 
 Studio and Web embed the library independently. Paged allows multiple local processes with separate page caches. Classic holds a lifetime file lock. The [PostgreSQL wire server](../POSTGRES.md) and [replication tool](../REPLICATION.md) are separate binaries with distinct responsibilities.
 
@@ -76,7 +76,7 @@ EXPLAIN SELECT id FROM orders WHERE region = 'West';
 | `Database::open_paged(path, cache_bytes)` | Opens an existing Paged file with a per-handle override. |
 | `Database::create(path)` | Atomically reserves a new Classic file. An existing path, even an empty file, causes an error. |
 | `Database::open_existing(path)` | Requires an existing database with a valid header. |
-| `Database::open(path)` | Opens an existing database or initializes a missing or empty file as Classic. |
+| `Database::open(path)` | Opens an existing database or creates a missing Classic file. An existing empty file is rejected. |
 
 The Classic [log implementation](../src/wal.rs) writes a versioned file header. Each committed write batch adds a frame containing the mutations as serialized JSON, with a **128 MiB limit per payload**. The frame uses separate CRC32 checksums for its payload and its header. The header checksum includes the frame’s file offset. The writer calls `sync_all` before releasing the changes to readers.
 

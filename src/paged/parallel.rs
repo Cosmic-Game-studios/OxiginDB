@@ -5,7 +5,10 @@ use super::*;
 use redb::WriteTransaction;
 use std::sync::{
     Mutex,
-    atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+    atomic::{
+        AtomicBool, AtomicU64, AtomicUsize,
+        Ordering::{Acquire, Relaxed, Release},
+    },
     mpsc,
 };
 
@@ -16,6 +19,7 @@ const STALE: &str = "Write conflict. The row or schema changed. Stage the statem
 #[derive(Default)]
 pub(super) struct Writers {
     pending: Mutex<Vec<Job>>,
+    poisoned: AtomicBool,
     transactions: AtomicU64,
     commits: AtomicU64,
     groups: AtomicU64,
@@ -171,10 +175,11 @@ impl Tx<'_> {
         }
         let op = if let Some(new) = &d.after {
             r.account(&new.row, 1);
-            self.data.put(&row_key(r.root, id), &new.bytes)?;
             if d.before.is_none() {
+                self.data.insert(&row_key(r.root, id), &new.bytes)?;
                 "INSERT"
             } else {
+                self.data.put(&row_key(r.root, id), &new.bytes)?;
                 "UPDATE"
             }
         } else {
@@ -211,8 +216,22 @@ impl Disk {
             .put(CATALOG, &serde_json::to_vec(&*tx.catalog).map_err(err)?)?;
         Ok(result)
     }
+    pub(super) fn check_writer(&self) -> Db<()> {
+        if self.writers.poisoned.load(Acquire) {
+            return Err(
+                "Paged writes disabled after a storage failure. Reopen the database.".into(),
+            );
+        }
+        Ok(())
+    }
     pub(super) fn complete(&self, w: WriteTransaction, n: usize) -> Db<()> {
-        w.commit().map_err(err)?;
+        self.check_writer()?;
+        if let Err(failure) = w.commit() {
+            self.writers.poisoned.store(true, Release);
+            return Err(format!(
+                "Paged commit failed ({failure}). The transaction outcome is unknown. Reopen and verify before retrying."
+            ));
+        }
         let stats = &self.writers;
         stats.transactions.fetch_add(n as u64, Relaxed);
         stats.commits.fetch_add(1, Relaxed);
@@ -223,6 +242,7 @@ impl Disk {
         Ok(())
     }
     fn claim(&self) -> Db<Option<WriteTransaction>> {
+        self.check_writer()?;
         match self.db.try_begin_write() {
             Ok(w) => Ok(Some(w)),
             Err(redb::TransactionError::WouldBlock) => Ok(None),
@@ -300,6 +320,7 @@ impl Disk {
                 // A failed unique check can occur after partial changes.
                 // Retry only once redb has confirmed that nothing committed.
                 if let Err(failure) = w.abort() {
+                    self.writers.poisoned.store(true, Release);
                     return reject(err(failure));
                 }
                 if jobs.len() == 1 {

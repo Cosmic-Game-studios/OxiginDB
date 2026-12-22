@@ -1,5 +1,17 @@
 # Release history
 
+## [v0.7.0 · Major security update · Pre-Preview](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.7.0-pre-preview)
+
+- Create authenticated encrypted archives, verify backups and restore to a new file. [Web scheduling](WEB.md#schedule-encrypted-backups) requires a private folder and passphrase. A full destination pauses backups.
+- Restrict [new files](docs/FilePermissions.md) to the current account on supported volumes. Live data, recovery tails and temporary snapshots need volume protection.
+- Verify Classic and Paged data, indexes and metadata. Preserve incomplete transaction suffixes before recovery. Additional page verification can increase open time.
+- Limit failed browser logins, expire sessions and API keys, support ending other sessions and bound local server requests.
+- Deliver [signed Windows updates](docs/SecurityUpdates.md) after automated policy and CI checks. This is the first installation with the updater.
+
+**Upgrade.** Back up first. Existing zero-byte databases are rejected. The CLI server now requires `OXIGIN_TCP_READ_TOKEN`. Writes require a distinct `OXIGIN_TCP_WRITE_TOKEN`. Existing files retain their permissions. Rotate or refresh credentials before expiry. All server interfaces remain for trusted local development only.
+
+[Windows x64 download](https://github.com/Cosmic-Game-studios/OxiginDB/releases/download/v0.7.0-pre-preview/OxiginDB-0.7.0-pre-preview-Windows-x64.zip)
+
 ## [v0.6.0 · Pre-Preview](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.6.0-pre-preview)
 
 - Find actions, tables and open tabs with **Ctrl+K** in [Web](WEB.md#keyboard-shortcuts) and [Studio](docs/Studio.md#find-an-action-table-or-open-tab). Studio's Explorer search now uses **Ctrl+Shift+F**.

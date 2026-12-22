@@ -41,6 +41,7 @@ fn windows_resources(release: &str) -> std::io::Result<()> {
         .set("FileVersion", env!("CARGO_PKG_VERSION"))
         .set("ProductName", "OxiginDB");
     for (binary, description) in [
+        ("OxiginUpdate", "OxiginDB Security Updates"),
         ("oxigindb", "OxiginDB Console and Server"),
         ("OxiginStudio", "OxiginDB Studio"),
         ("OxiginWeb", "OxiginDB Web"),
@@ -49,6 +50,9 @@ fn windows_resources(release: &str) -> std::io::Result<()> {
         ("OxiginMCP", "OxiginDB Agent Tools"),
         ("OxiginBridge", "OxiginDB MySQL Bridge"),
     ] {
+        if binary == "OxiginUpdate" && env::var_os("CARGO_FEATURE_UPDATES").is_none() {
+            continue;
+        }
         if binary == "OxiginPG" && env::var_os("CARGO_FEATURE_PG").is_none() {
             continue;
         }

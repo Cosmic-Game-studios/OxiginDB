@@ -7,8 +7,11 @@ use std::fmt::Write as _;
 #[derive(Default)]
 pub(super) struct Tools {
     origin: String,
-    pub(super) reveal: Option<String>,
+    pub(super) reveal: Option<zeroize::Zeroizing<String>>,
     keys: Vec<Summary>,
+    sessions: usize,
+    minutes_left: u64,
+    backup: String,
     pub(super) trash: Vec<String>,
     collection: String,
     embedding: String,
@@ -17,9 +20,20 @@ pub(super) struct Tools {
     draft: Fields,
 }
 impl Workspace {
+    pub fn security(
+        &mut self,
+        sessions: usize,
+        minutes_left: u64,
+        backups: &crate::backup::Status,
+    ) {
+        self.tools.sessions = sessions;
+        self.tools.minutes_left = minutes_left;
+        self.tools.backup = backups.describe();
+    }
+
     pub fn managed(&mut self, action: &str, result: Result<Option<String>, String>) {
         self.home.section = super::databases::Section::Overview;
-        self.page = if action.starts_with("api_") {
+        self.page = if action.starts_with("api_") || action == "end_others" {
             "agents"
         } else {
             "databases"
@@ -30,10 +44,13 @@ impl Workspace {
         self.tools.reveal = None;
         match result {
             Err(e) => self.report_error(e),
-            Ok(Some(key)) => self.tools.reveal = Some(key),
+            Ok(Some(key)) => self.tools.reveal = Some(zeroize::Zeroizing::new(key)),
             Ok(None) => {
                 self.note = Some(
                     match action {
+                        "end_others" => {
+                            "Other browser sessions ended. Login tokens and API keys are unchanged."
+                        }
                         "api_revoke" => "Key revoked for this server session.",
                         "database_restore" => "Database restored.",
                         _ => "Database moved to Trash. You can restore it below.",
@@ -149,6 +166,33 @@ pub(super) fn render(ws: &Workspace, db: &Database, admin: bool, token: &str) ->
     format!(r#"<div class="ix">{content}</div>"#)
 }
 
+fn security(state: &Tools, admin: bool, token: &str) -> String {
+    let mut html = format!(
+        r#"<section class="panel"><div class="ix-title">{}<h2>Browser sessions</h2></div>
+        <p>Sign-in ends after 60 minutes of inactivity or 8 hours in total. This session has at most <b>{} min</b> left. Save important drafts separately.</p>"#,
+        icon("shield"),
+        state.minutes_left
+    );
+    if admin {
+        let _ = write!(
+            html,
+            r#"<div class="ix-item"><strong>Active on this server</strong><span class="ix-pill">{}/32</span></div>
+            <details><summary>End other sessions</summary>
+            <p>This signs out other Admins and Viewers. Their unsaved drafts will be lost. Shared login tokens and API keys will still work.</p>
+            {}<label class="ix-consent"><input type="checkbox" required name="confirm" value="end"> Keep only this browser session</label>
+            <button class="btn ix-danger">End other sessions</button></form></details>
+            </section><section class="panel"><div class="ix-title">{}<h2>Encrypted backups</h2></div>
+            <p role="status">{}</p><p>Only configured databases are protected. Keep the passphrase separately and test a restore to a fresh file. See WEB.md for setup and recovery.</p>"#,
+            state.sessions,
+            form(token, "end_others"),
+            icon("clock"),
+            h(&state.backup)
+        );
+    }
+    html.push_str("</section>");
+    html
+}
+
 fn agents(ws: &Workspace, db: &Database, admin: bool, token: &str) -> Result<String, String> {
     let state = &ws.tools;
     let mut keys = String::new();
@@ -164,7 +208,9 @@ fn agents(ws: &Workspace, db: &Database, admin: bool, token: &str) -> Result<Str
             keys,
             r#"<div class="ix-title">{}<h2>API keys</h2><span class="ix-pill">{}</span></div>
         <p>Each key connects only to <b>{}</b>. Anyone with a write key can change data and drop tables.</p>
-        {}<div class="ix-inline"><select name="scope" aria-label="Key permissions"><option value="read">Read only</option><option value="write">Read and write</option></select><button class="btn primary">{} Create key</button></div></form>"#,
+        {}<div class="ix-fields"><label>Access<select name="scope"><option value="read">Read only</option><option value="write">Read and write</option></select></label>
+        <label>Expires after<select name="ttl"><option value="1">1 hour</option><option value="24" selected>24 hours</option><option value="168">7 days</option></select></label></div>
+        <button class="btn primary">{} Create key</button></form>"#,
             icon("agents"),
             state.keys.len(),
             h(&ws.db_name),
@@ -174,7 +220,7 @@ fn agents(ws: &Workspace, db: &Database, admin: bool, token: &str) -> Result<Str
         for key in state.keys.iter().rev() {
             let _ = write!(
                 keys,
-                r#"<div class="ix-item"><div><b>{}</b><small>ID {} · {}</small></div>{}{}<button class="btn ix-danger">Revoke</button></form></div>"#,
+                r#"<div class="ix-item"><div><b>{}</b><small>ID {} · {} · {} min left</small></div>{}{}<button class="btn ix-danger">Revoke</button></form></div>"#,
                 if key.scope == "write" {
                     "Read and write"
                 } else {
@@ -186,11 +232,12 @@ fn agents(ws: &Workspace, db: &Database, admin: bool, token: &str) -> Result<Str
                 } else {
                     "Session"
                 },
+                key.minutes_left,
                 form(token, "api_revoke"),
                 hidden("key_id", &key.id)
             );
         }
-        keys.push_str("<p>Session keys expire when the server stops. Remove environment keys from the launch configuration to keep them revoked after a restart.</p>");
+        keys.push_str("<p>Sign-out leaves API access active. Restarting clears issued keys and reloads environment keys for seven days. Remove revoked keys from your launch settings.</p>");
     } else {
         keys.push_str("<h2>API keys</h2><p>Sign in as Admin to create or revoke credentials.</p>");
     }
@@ -216,9 +263,10 @@ Authorization: Bearer &lt;your key&gt;</pre><p>See API.md and docs/openapi.json 
         );
     }
     let indexing = indexing_panel(db)?;
+    let controls = security(state, admin, token);
     Ok(format!(
         r#"<div class="ix-grid"><div class="ix-stack"><section class="panel">{keys}</section>
-        {indexing}</div>
+        {controls}{indexing}</div>
         <div class="ix-stack">{info}<section class="panel"><div class="ix-title">{}<h2>MySQL Bridge</h2></div>
         <p>Set <code>OXIGIN_MYSQL_URL</code> in a private terminal and run <code>OxiginBridge</code> for a read-only inventory. Use <code>--help</code> for single-table maintenance.</p>
         <p>Maintenance can lock or rebuild tables. Test on a copy first and review MYSQL.md.</p></section></div></div>"#,

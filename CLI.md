@@ -64,6 +64,22 @@ Table output truncates fields over 64 characters. Use `--json` to write the comp
 
 For automation, `create shop.oxdb --json` returns the new path in `created` and the release in `release`. Use `--version --json` to read `product` and `release` without opening a database.
 
+## Check a database and make an encrypted backup
+
+Close the database in other applications first. Use `verify` to check a closed Classic or Paged file without running recovery. Choose new names for the archive and restored database.
+
+```powershell
+.\oxigindb.exe verify cinema.oxdb
+.\oxigindb.exe backup cinema.oxdb cinema-01.oxbak
+.\oxigindb.exe verify-backup cinema-01.oxbak
+.\oxigindb.exe restore cinema-01.oxbak restored.oxdb
+.\oxigindb.exe info restored.oxdb
+```
+
+Enter the passphrase at the hidden prompt. For automation, supply `OXIGIN_BACKUP_PASSPHRASE` from a secret manager. The two check commands support `--json` and return `verified` with the file name. Backup and restore return `created`. A restored database is **unencrypted**. Read [Encrypted backups](docs/EncryptedBackups.md) for staging space, passphrase handling and restore checks.
+
+Opening a Classic database normally can recover an incomplete final transaction. The interactive console reports where it saved the incomplete tail. If you suspect damage, preserve the original file and check it with `verify` before opening it.
+
 ## Paged storage
 
 Classic rebuilds its in-memory tables from a transaction log on open. Paged stores data in disk pages and lets you choose a cache size. The page cache budget covers cached pages only. Queries, results and other process allocations can consume additional memory.
@@ -106,26 +122,34 @@ Use [OxiginWeb](API.md) to host the keyed REST API, [OxiginMCP](MCP.md) for codi
 
 ## Local server for multiple clients
 
-Start the server in a separate PowerShell window. You can omit the port to use the default.
+Start with read-only access. This PowerShell example assigns a fresh token without displaying it and starts the server in a separate window. The server inherits the read token at launch.
 
 ```powershell
-.\oxigindb.exe serve --db cinema.oxdb --port 7432
+$env:OXIGIN_TCP_READ_TOKEN = .\oxigindb.exe --generate-token
+Remove-Item Env:OXIGIN_TCP_WRITE_TOKEN -ErrorAction SilentlyContinue
+Start-Process -FilePath .\oxigindb.exe -ArgumentList 'serve','--db','cinema.oxdb','--port','7432'
+$env:OXIGIN_TOKEN = $env:OXIGIN_TCP_READ_TOKEN
+Remove-Item Env:OXIGIN_TCP_READ_TOKEN
 ```
 
-The server generates a new session token at startup. Copy its `$env:OXIGIN_TOKEN` command into a second PowerShell window. Keep this token private. It grants full read and write access to the database.
+Wait for the server to display its listening address. Run the client in your original window.
 
 ```powershell
 .\oxigindb.exe connect --port 7432 --sql "SHOW TABLES" --json
 .\oxigindb.exe connect --port 7432
 ```
 
-Press Ctrl+C to stop the server. Restarting it replaces the token. Use `Remove-Item Env:OXIGIN_TOKEN` to clear the variable in the client window.
+To allow writes, replace the second line of the startup example with `$env:OXIGIN_TCP_WRITE_TOKEN = .\oxigindb.exe --generate-token`. Give the write token only to clients that need it through their `OXIGIN_TOKEN` environment variable. A batch that includes any writes requires the write token. The read token is always required on the server.
 
-The server is designed for trusted local development. It listens on `127.0.0.1` only. It has no TLS, user roles or server identity verification. Avoid port forwarding. Send the token only to your own running server on the correct port. OxiginDB uses a custom protocol.
+Both tokens must be independent 64-character hexadecimal strings. The server rejects repeated halves and tokens identical apart from case. Clients must use the exact token. `--generate-token` emits a secret on standard output, including in its `--json` form. Keep it out of logs. Server startup never displays these credentials.
+
+Press Ctrl+C in the server window to stop it. To rotate credentials, restart with newly generated tokens. Clear the client variable with `Remove-Item Env:OXIGIN_TOKEN` and any write token with `Remove-Item Env:OXIGIN_TCP_WRITE_TOKEN`.
+
+The server listens on `127.0.0.1` only. Its local protocol sends tokens and data in cleartext and has no TLS or server identity verification. Use it only on a trusted machine, avoid port forwarding and check the server address before connecting.
 
 ## Client protocol
 
-Send one UTF-8 JSON line ending in LF per TCP connection. Encode a line break **inside the SQL string** as `\n`. Replace the placeholder with the 64 hexadecimal characters shown by the server.
+Send one UTF-8 JSON line ending in LF per TCP connection. Encode a line break **inside the SQL string** as `\n`. Replace the placeholder with the selected read or write token.
 
 ```json
 {"token":"<session token>","sql":"SHOW TABLES"}
@@ -142,9 +166,14 @@ Each entry in `rows` is an array in column order. SQL values become JSON numbers
 | Limit | Value |
 |---|---|
 | Concurrent connections | 16 |
+| Concurrent SQL workers | 4 |
 | Request including LF | 4 MiB |
+| SQL per request | 128 KiB and at most 128 statements |
+| Result | 10,000 rows and 512 columns |
 | Response including LF | 16 MiB |
-| Server timeout per read or write | 10 seconds |
-| Client timeout per read | 60 seconds |
+| Server request including authentication | 10 seconds total |
+| Server response write | 10 seconds total |
+| Client connection and request write | 10 seconds each |
+| Client response read | 60 seconds total |
 
-These limits apply to network transfers. SQL execution has no separate time or memory limit. Use `LIMIT` to keep large results manageable. If the connection drops, a timeout occurs or a response exceeds the size limit, changes may already be committed. Check the data before retrying.
+Transfer deadlines do not cancel SQL execution. Use `LIMIT` to keep large results manageable. If the connection drops, a timeout occurs or a response exceeds a result limit, changes may already be committed. Check the data before retrying.

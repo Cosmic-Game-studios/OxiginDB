@@ -15,7 +15,8 @@ mod file;
 mod keys;
 mod read;
 mod replication;
-pub(crate) use file::{detect, open, validate_locked};
+mod verify;
+pub(crate) use file::{detect, is_paged_file, open, validate_locked, verify_file};
 pub(crate) use keys::Bounds;
 use keys::*;
 pub use read::ReadSnapshot;
@@ -145,10 +146,20 @@ impl Map<'_> {
         .map_err(err)
     }
     fn put(&mut self, k: &[u8], v: &[u8]) -> Db<()> {
+        self.store(k, v, true)
+    }
+    fn insert(&mut self, k: &[u8], v: &[u8]) -> Db<()> {
+        self.store(k, v, false)
+    }
+    fn store(&mut self, k: &[u8], v: &[u8], replace: bool) -> Db<()> {
         let Self::Writer(t) = self else {
             return Err("Read-only transaction.".into());
         };
-        t.insert(k, v).map_err(err)?;
+        // Never let a damaged tree counter turn a new row, index posting
+        // or replication record into a silent overwrite. Abort the transaction.
+        if t.insert(k, v).map_err(err)?.is_some() != replace {
+            return Err("Paged record conflict. Verify the database before retrying.".into());
+        }
         Ok(())
     }
     fn remove(&mut self, k: &[u8]) -> Db<()> {
@@ -203,6 +214,7 @@ impl Disk {
         })
     }
     fn transaction<T>(&self, f: impl FnOnce(&mut Tx<'_>) -> Db<T>) -> Db<T> {
+        self.check_writer()?;
         let w = self.db.begin_write().map_err(err)?;
         let result = Self::apply(&w, f)?;
         self.complete(w, 1)?;
@@ -238,12 +250,11 @@ impl Disk {
 
 impl<'a> Tx<'a> {
     fn new(data: Map<'a>) -> Db<Self> {
-        let catalog: Catalog = serde_json::from_slice(
+        let catalog = Catalog::decode(
             data.lookup(CATALOG)?
                 .ok_or("Missing OxiginDB catalog.")?
                 .value(),
-        )
-        .map_err(err)?;
+        )?;
         Ok(Self {
             data,
             catalog: read::CatalogRef(Arc::new(catalog)),

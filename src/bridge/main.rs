@@ -442,6 +442,8 @@ fn start(args: Vec<String>) -> std::result::Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(feature = "updates", windows, target_arch = "x86_64", not(test)))]
+    oxigindb::updates::start();
     let json = env::args_os().skip(1).any(|arg| arg == "--json");
     let args = env::args_os()
         .skip(1)

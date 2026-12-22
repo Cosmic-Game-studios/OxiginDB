@@ -19,6 +19,7 @@ viewer   Read-only. Set OXIGIN_PG_VIEWER_PASSWORD.
 writer   Read and write. Disabled unless OXIGIN_PG_WRITER_PASSWORD is set.
 Use separate generated passwords. Local cleartext transport, no TLS.
 Send one OxiginDB statement per simple query, or a prepared SELECT.
+Authenticate in 10 seconds. Reconnect after one hour or the session budget.
 See POSTGRES.md for supported parameters and limits.";
 
 struct Credentials {
@@ -151,6 +152,7 @@ async fn run() -> Result<(), String> {
     );
     loop {
         let (stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
+        let accepted = tokio::time::Instant::now();
         let Ok(slot) = clients.clone().try_acquire_owned() else {
             // Do not queue more tasks when all connection slots are occupied.
             continue;
@@ -158,13 +160,15 @@ async fn run() -> Result<(), String> {
         let server = server.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            wire::serve(stream, server).await;
+            wire::serve(stream, server, accepted).await;
         });
     }
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    #[cfg(all(feature = "updates", windows, target_arch = "x86_64", not(test)))]
+    oxigindb::updates::start();
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {

@@ -1,13 +1,18 @@
 use crate::{Credentials, Role, Server, extended::Extended, sql};
-use std::{io, sync::Arc, time::Duration};
+use std::{collections::HashSet, io, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 
 const STARTUP: usize = 8192;
 const MAX_SQL: usize = 128 * 1024;
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(120);
+const SESSION_TIME: Duration = Duration::from_secs(3600);
+const SESSION_MESSAGES: usize = 100_000;
+const SESSION_BYTES: usize = 256 * 1024 * 1024;
 const V3: u32 = 196608;
 const SSL: u32 = 80877103;
 const GSS: u32 = 80877104;
@@ -66,12 +71,16 @@ fn startup(parameters: &[u8]) -> Result<&str> {
     let mut fields = text.strip_suffix("\0\0").ok_or_else(protocol)?.split('\0');
     let mut user = None;
     let mut database = None;
+    let mut keys = HashSet::new();
     while let Some(key) = fields.next() {
+        if key.is_empty() || !keys.insert(key) {
+            return Err(protocol());
+        }
         let value = fields.next().ok_or_else(protocol)?;
         match key {
-            "user" if user.is_none() && !value.is_empty() => user = Some(value),
-            "database" if database.is_none() => database = Some(value),
-            "user" | "database" | "" => return Err(protocol()),
+            "user" if !value.is_empty() => user = Some(value),
+            "database" => database = Some(value),
+            "user" => return Err(protocol()),
             "client_encoding"
                 if value.eq_ignore_ascii_case("UTF8") || value.eq_ignore_ascii_case("UTF-8") => {}
             "client_encoding" => return Err(Error("22023", "Only UTF8 is supported.".into())),
@@ -92,8 +101,20 @@ fn startup(parameters: &[u8]) -> Result<&str> {
     user.ok_or_else(protocol)
 }
 
-async fn authenticate(socket: &mut TcpStream, credentials: &Credentials) -> Result<Option<Role>> {
-    let mut probes = 0;
+fn auth_timeout() -> Error {
+    Error("08001", "Authentication timed out.".into())
+}
+
+async fn authenticate(
+    socket: &mut TcpStream,
+    credentials: &Credentials,
+    deadline: Instant,
+) -> Result<Option<Role>> {
+    if Instant::now() >= deadline {
+        return Err(auth_timeout());
+    }
+    let mut ssl_seen = false;
+    let mut gss_seen = false;
     let params = loop {
         let mut body = payload(socket, STARTUP - 4).await?;
         if body.len() < 4 {
@@ -101,8 +122,15 @@ async fn authenticate(socket: &mut TcpStream, credentials: &Credentials) -> Resu
         }
         let version = u32::from_be_bytes(body[..4].try_into().unwrap());
         match version {
-            SSL | GSS if body.len() == 4 && probes < 2 => {
-                probes += 1;
+            SSL | GSS if body.len() == 4 => {
+                let seen = if version == SSL {
+                    &mut ssl_seen
+                } else {
+                    &mut gss_seen
+                };
+                if std::mem::replace(seen, true) {
+                    return Err(protocol());
+                }
                 socket.write_all(b"N").await?;
             }
             CANCEL => return Ok(None),
@@ -115,11 +143,18 @@ async fn authenticate(socket: &mut TcpStream, credentials: &Credentials) -> Resu
     if socket.read_u8().await? != b'p' {
         return Err(protocol());
     }
-    let password = payload(socket, 1024).await?;
+    let password = payload(socket, 65).await?;
     let supplied = password.strip_suffix(&[0]).ok_or_else(protocol)?;
+    if supplied.contains(&0) {
+        return Err(protocol());
+    }
     let role = credentials
         .verify(user, supplied)
         .ok_or_else(|| Error("28P01", "Password authentication failed.".into()))?;
+    // A buffered future can finish on the first poll even at timeout.
+    if Instant::now() >= deadline {
+        return Err(auth_timeout());
+    }
 
     let mut reply = Vec::new();
     frame(&mut reply, b'R', &0u32.to_be_bytes());
@@ -185,26 +220,89 @@ async fn query(
     response
 }
 
-async fn session(socket: &mut TcpStream, server: Arc<Server>) -> Result<()> {
-    let Some(role) = timeout(
-        Duration::from_secs(10),
-        authenticate(socket, &server.credentials),
+// Count all post-login messages, including flushes and frames ignored while
+// recovering to Sync. Reserve enough space for one complete reply *before*
+// dispatch so the byte limit cannot suppress confirmation of a committed write.
+struct Budget {
+    expires: Instant,
+    messages: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    fn new(accepted: Instant) -> Self {
+        Self {
+            expires: accepted + SESSION_TIME,
+            messages: SESSION_MESSAGES,
+            bytes: SESSION_BYTES,
+        }
+    }
+
+    fn exhausted() -> Error {
+        Error(
+            "54000",
+            "Session limit reached. Reconnect before sending another command.".into(),
+        )
+    }
+
+    fn charge(&mut self, payload: usize) -> Result<()> {
+        if self.messages == 0
+            || Instant::now() >= self.expires
+            || self.bytes < payload + 5 + sql::MAX_BYTES
+        {
+            return Err(Self::exhausted());
+        }
+        self.messages -= 1;
+        self.bytes -= payload + 5;
+        Ok(())
+    }
+
+    async fn read(&mut self, socket: &mut TcpStream) -> Result<(u8, Vec<u8>)> {
+        if self.messages == 0 || self.bytes < 5 + sql::MAX_BYTES {
+            return Err(Self::exhausted());
+        }
+        let deadline = self.expires.min(Instant::now() + READ_TIMEOUT);
+        let (kind, body) = timeout_at(deadline, async {
+            let kind = socket.read_u8().await?;
+            // Validate the frame header before allocating a body or waiting for it.
+            let max = match kind {
+                b'X' | b'S' | b'H' => 0,
+                b'D' | b'C' => 130, // object byte and a terminated name
+                b'E' => 133,        // terminated name and a four-byte fetch count
+                b'P' | b'B' | b'Q' => MAX_SQL + 1,
+                _ => return Err(protocol()),
+            };
+            Ok((kind, payload(socket, max).await?))
+        })
+        .await
+        .map_err(|_| {
+            if Instant::now() >= self.expires {
+                Self::exhausted()
+            } else {
+                Error("08006", "Idle connection closed.".into())
+            }
+        })??;
+        self.charge(body.len())?;
+        Ok((kind, body))
+    }
+}
+
+async fn session(socket: &mut TcpStream, server: Arc<Server>, accepted: Instant) -> Result<()> {
+    let deadline = accepted + AUTH_TIMEOUT;
+    let Some(role) = timeout_at(
+        deadline,
+        authenticate(socket, &server.credentials, deadline),
     )
     .await
-    .map_err(|_| Error("08001", "Authentication timed out.".into()))??
+    .map_err(|_| auth_timeout())??
     else {
         return Ok(());
     };
     let mut skip_until_sync = false;
     let mut extended = Extended::default();
+    let mut budget = Budget::new(accepted);
     loop {
-        let (kind, mut body) = timeout(Duration::from_secs(120), async {
-            let kind = socket.read_u8().await?;
-            let body = payload(socket, MAX_SQL + 1).await?;
-            Ok::<_, Error>((kind, body))
-        })
-        .await
-        .map_err(|_| Error("08006", "Idle connection closed.".into()))??;
+        let (kind, mut body) = budget.read(socket).await?;
         let mut out = match kind {
             b'X' if body.is_empty() => return Ok(()),
             b'S' if body.is_empty() => {
@@ -237,17 +335,77 @@ async fn session(socket: &mut TcpStream, server: Arc<Server>) -> Result<()> {
         if matches!(kind, b'Q' | b'S') {
             out.extend_from_slice(READY);
         }
+        budget.bytes = budget
+            .bytes
+            .checked_sub(out.len())
+            .ok_or_else(Budget::exhausted)?;
         timeout(Duration::from_secs(15), socket.write_all(&out))
             .await
             .map_err(|_| Error("08006", "Write timeout.".into()))??;
     }
 }
 
-pub async fn serve(mut socket: TcpStream, server: Arc<Server>) {
+pub async fn serve(mut socket: TcpStream, server: Arc<Server>, accepted: Instant) {
+    if !socket.peer_addr().is_ok_and(|peer| peer.ip().is_loopback()) {
+        return;
+    }
     let _ = socket.set_nodelay(true);
-    if let Err(error) = session(&mut socket, server).await
+    if let Err(error) = session(&mut socket, server, accepted).await
         && error.0 != "08006"
     {
         let _ = timeout(Duration::from_secs(2), socket.write_all(&error.bytes(true))).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_caps_are_cumulative_and_reserve_the_whole_reply() {
+        let mut budget = Budget::new(Instant::now());
+        budget.bytes = sql::MAX_BYTES + 5 + 13;
+        assert_eq!(budget.charge(14).unwrap_err().0, "54000");
+        budget.charge(13).unwrap();
+        assert_eq!(budget.bytes, sql::MAX_BYTES);
+        assert_eq!(budget.charge(0).unwrap_err().0, "54000");
+        let mut budget = Budget::new(Instant::now());
+        budget.messages = 1;
+        budget.charge(0).unwrap();
+        assert_eq!(budget.charge(0).unwrap_err().0, "54000");
+        let mut budget = Budget::new(Instant::now());
+        budget.expires = Instant::now();
+        assert_eq!(budget.charge(0).unwrap_err().0, "54000");
+    }
+
+    #[tokio::test]
+    async fn expired_authentication_cannot_be_extended_by_buffered_input() {
+        let listener = crate::TcpListener::bind((crate::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let credentials = Credentials::new(crate::generate_password().unwrap(), None).unwrap();
+        let mut frames = Vec::new();
+        frame(
+            &mut frames,
+            0,
+            b"\0\x03\0\0user\0viewer\0database\0oxigindb\0\0",
+        );
+        frame(
+            &mut frames,
+            b'p',
+            format!("{}\0", credentials.viewer).as_bytes(),
+        );
+        client.write_all(&frames[1..]).await.unwrap();
+        assert_eq!(
+            authenticate(&mut socket, &credentials, Instant::now())
+                .await
+                .unwrap_err()
+                .0,
+            "08001"
+        );
     }
 }

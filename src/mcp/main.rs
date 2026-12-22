@@ -237,6 +237,8 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(feature = "updates", windows, target_arch = "x86_64", not(test)))]
+    oxigindb::updates::start();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {

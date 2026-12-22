@@ -29,3 +29,10 @@
 .vscode/
 .DS_Store
 Thumbs.db
+
+*.oxbak
+*.tail-*
+/oxigin-channel.json
+/.oxigin-*
+/oxigin-updates.off
+__pycache__/

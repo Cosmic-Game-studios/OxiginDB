@@ -5,7 +5,7 @@
 use crate::model::{Expr, Operand, Statement, Value};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 12] = b"OXIGINDB\x01\0\0\0";
 const TAG: &[u8; 4] = b"TXN1";
@@ -35,6 +35,7 @@ pub struct Wal {
     file: File,
     bytes: u64,
     poisoned: bool,
+    recovered_tail: Option<PathBuf>,
 }
 
 fn io_error(error: io::Error) -> String {
@@ -51,6 +52,42 @@ fn check_size(file: &File, expected: u64) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+// A partial last frame and some types of external truncation look identical.
+// Retain the exact suffix, including its partial header, before discarding it.
+// Both files are private, and publication is no-clobber even across retries.
+fn preserve_tail(file: &mut File, path: &Path, end: u64, size: u64) -> Result<PathBuf, String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temp = crate::private_file::tempfile_in(parent).map_err(io_error)?;
+    let mut name = path
+        .file_name()
+        .ok_or("Missing database name.")?
+        .to_os_string();
+    name.push(format!(".tail-{end}-"));
+    name.push(
+        temp.path()
+            .file_name()
+            .ok_or("Missing recovery file name.")?,
+    );
+    let dest = parent.join(name);
+    file.seek(SeekFrom::Start(end)).map_err(io_error)?;
+    let n = io::copy(&mut file.take(size - end), &mut temp).map_err(io_error)?;
+    if n != size - end {
+        return Err("The incomplete transaction changed during recovery.".into());
+    }
+    temp.as_file().sync_all().map_err(io_error)?;
+    temp.persist_noclobber(&dest)
+        .map_err(|e| io_error(e.error))?;
+    #[cfg(unix)]
+    File::open(parent)
+        .and_then(|f| f.sync_all())
+        .map_err(io_error)?;
+    check_size(file, size)?;
+    Ok(dest)
 }
 
 fn header_checksum(offset: u64, header: &[u8]) -> [u8; 4] {
@@ -122,26 +159,32 @@ impl Wal {
     ) -> Result<Self, String> {
         // The OS arbitrates creation. Keep that same handle for locking,
         // initialization, recovery and all later appends.
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(mode == OpenMode::OpenOrCreate)
-            .create_new(mode == OpenMode::CreateNew)
-            .truncate(false)
-            .open(path)
-            .map_err(|e| match (mode, e.kind()) {
-                (OpenMode::CreateNew, io::ErrorKind::AlreadyExists) => {
-                    format!(
-                        "'{}' already exists. Choose a new file name.",
-                        path.display()
-                    )
+        let existing = || OpenOptions::new().read(true).write(true).open(path);
+        let (file, actual) = match mode {
+            OpenMode::Existing => existing().map(|file| (file, OpenMode::Existing)),
+            _ => match crate::private_file::create_new(path) {
+                Err(e)
+                    if mode == OpenMode::OpenOrCreate
+                        && e.kind() == io::ErrorKind::AlreadyExists =>
+                {
+                    existing().map(|file| (file, OpenMode::Existing))
                 }
-                (OpenMode::Existing, io::ErrorKind::NotFound) => {
-                    format!("Database '{}' does not exist.", path.display())
-                }
-                _ => format!("Could not open '{}' ({e})", path.display()),
-            })?;
-        Self::from_file(file, path, mode, replay)
+                result => result.map(|file| (file, OpenMode::CreateNew)),
+            },
+        }
+        .map_err(|e| match (mode, e.kind()) {
+            (OpenMode::CreateNew, io::ErrorKind::AlreadyExists) => {
+                format!(
+                    "'{}' already exists. Choose a new file name.",
+                    path.display()
+                )
+            }
+            (OpenMode::Existing, io::ErrorKind::NotFound) => {
+                format!("Database '{}' does not exist.", path.display())
+            }
+            _ => format!("Could not open '{}' ({e})", path.display()),
+        })?;
+        Self::from_file(file, path, actual, replay)
     }
 
     pub(crate) fn snapshot_writer(file: File, path: &Path) -> Result<Self, String> {
@@ -175,6 +218,7 @@ impl Wal {
                 path.display()
             ));
         }
+        let mut recovered_tail = None;
         let bytes = if size == 0 {
             file.write_all(MAGIC)
                 .and_then(|_| file.sync_all())
@@ -194,6 +238,8 @@ impl Wal {
             let end = recover(&file, size, replay)?;
             check_size(&file, size)?;
             if end < size {
+                recovered_tail = Some(preserve_tail(&mut file, path, end, size)
+                    .map_err(|e| format!("Cannot preserve the incomplete transaction. The database was not truncated. {e}"))?);
                 file.set_len(end)
                     .and_then(|_| file.sync_all())
                     .map_err(io_error)?;
@@ -205,6 +251,7 @@ impl Wal {
             file,
             bytes,
             poisoned: false,
+            recovered_tail,
             stats: CommitStats::default(),
         })
     }
@@ -222,6 +269,25 @@ impl Wal {
 
     pub fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    fn verify(&mut self, live: &crate::State) -> Result<(), String> {
+        if self.poisoned {
+            return Err("Cannot verify a log after an I/O failure. Reopen the database.".into());
+        }
+        // The WAL uses one cursor. A failed check must never leave it pointing
+        // inside an existing frame for the next append.
+        self.poisoned = true;
+        check_size(&self.file, self.bytes)?;
+        let replayed = replay_exact(&self.file)?;
+        if &replayed != live {
+            return Err("Replayed database differs from live state. Writes disabled.".into());
+        }
+        self.file
+            .seek(SeekFrom::Start(self.bytes))
+            .map_err(io_error)?;
+        self.poisoned = false;
+        Ok(())
     }
 
     pub fn append(&mut self, statements: &[Statement]) -> Result<(), String> {
@@ -268,6 +334,10 @@ impl Wal {
 
         self.poisoned = true;
         check_size(&self.file, self.bytes)?;
+        let expected = self
+            .bytes
+            .checked_add(frame.len() as u64)
+            .ok_or("Transaction log length overflow.")?;
         if let Err(write) = self
             .file
             .write_all(&frame)
@@ -275,6 +345,15 @@ impl Wal {
         {
             // Never append beyond a torn write. A failed sync can leave an
             // entire, replayable transaction on disk until truncation is durable.
+            if !self
+                .file
+                .metadata()
+                .is_ok_and(|m| (self.bytes..=expected).contains(&m.len()))
+            {
+                return Err(format!(
+                    "Write failed ({write}). Unexpected log length. Transaction outcome unknown. No truncation attempted. Reopen the database."
+                ));
+            }
             if let Err(repair) = self
                 .file
                 .set_len(self.bytes)
@@ -285,16 +364,73 @@ impl Wal {
                     "Write failed ({write}). The status of the pending transactions is unknown ({repair}). Reopen the database."
                 ));
             }
-            self.poisoned = false;
-            return Err(io_error(write));
+            return Err(format!(
+                "{}. Writes disabled until the database is reopened.",
+                io_error(write)
+            ));
         }
-        self.bytes += frame.len() as u64;
+        check_size(&self.file, expected)
+            .map_err(|e| format!("{e} Transaction outcome unknown."))?;
+        self.bytes = expected;
         self.stats.transactions += count as u64;
         self.stats.syncs += 1;
         self.stats.grouped_syncs += u64::from(count > 1);
         self.stats.largest_group = self.stats.largest_group.max(count);
         self.poisoned = false;
         Ok(())
+    }
+}
+
+fn replay_exact(mut file: &File) -> Result<crate::State, String> {
+    let size = file.metadata().map_err(io_error)?.len();
+    file.rewind().map_err(io_error)?;
+    let mut state = crate::State::default();
+    let end = recover(file, size, |batch| {
+        for stmt in batch {
+            state.replay(stmt)?;
+        }
+        Ok(())
+    })?;
+    if end != size {
+        return Err(format!(
+            "Incomplete Classic transaction at byte {end}. No repair attempted."
+        ));
+    }
+    check_size(file, size)?;
+    Ok(state)
+}
+
+impl crate::Database {
+    /// Path of the exact incomplete suffix preserved during this Classic open.
+    pub fn recovered_tail(&self) -> Result<Option<PathBuf>, String> {
+        let inner = self.inner.read().map_err(|_| crate::LOCK_ERR)?;
+        Ok(inner.wal.as_ref().and_then(|w| w.recovered_tail.clone()))
+    }
+
+    /// Verify a closed database in read-only mode. No creation, truncation,
+    /// recovery or repair. An unclean shutdown can require recovery first.
+    pub fn verify_file(path: impl AsRef<Path>) -> Result<(), String> {
+        let file = File::open(path.as_ref()).map_err(io_error)?;
+        if crate::paged::is_paged_file(&file)? {
+            return crate::paged::verify_file(file);
+        }
+        file.try_lock_shared()
+            .map_err(|e| format!("Cannot lock database for verification ({e})"))?;
+        replay_exact(&file).map(|_| ())
+    }
+
+    /// Compare a Classic replay against the active state, or stream the rows,
+    /// totals, indexes and replication log of one Paged read snapshot.
+    /// Use verify_file for a physical check of a closed Paged database.
+    pub fn verify_integrity(&self) -> Result<(), String> {
+        if let Some(disk) = &self.disk {
+            return disk.verify();
+        }
+        let mut inner = self.inner.write().map_err(|_| crate::LOCK_ERR)?;
+        let crate::Inner { state, wal } = &mut *inner;
+        wal.as_mut()
+            .ok_or("In-memory databases have no persistent file to check.")?
+            .verify(state)
     }
 }
 
@@ -310,7 +446,7 @@ pub fn validate_locked(mut file: &File) -> Result<(), String> {
     if recover(file, size, |_| Ok(()))? != size {
         return Err("Incomplete database file. Recover and back up the database first.".into());
     }
-    Ok(())
+    check_size(file, size)
 }
 
 fn recover(
@@ -352,10 +488,11 @@ fn recover(
         if total > remaining {
             // Every v1 batch begins with an array of tagged mutation objects.
             // Keep the original file if even that prefix is inconsistent.
-            let mut prefix = [0; 3];
-            let count = (remaining as usize - HEADER).min(prefix.len());
-            reader.read_exact(&mut prefix[..count]).map_err(io_error)?;
-            if prefix[..count] != b"[{\""[..count] {
+            payload.resize(remaining as usize - HEADER, 0);
+            reader.read_exact(&mut payload).map_err(io_error)?;
+            if !b"[{\"".starts_with(&payload[..payload.len().min(3)])
+                || !matches!(serde_json::from_slice::<Vec<Statement>>(&payload), Err(e) if e.is_eof())
+            {
                 return Err(format!("Corrupt partial transaction at byte {offset}."));
             }
             break;
@@ -608,6 +745,21 @@ mod tests {
     }
 
     #[test]
+    fn failed_online_verification_never_appends_at_the_read_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("failed-check");
+        let mut wal = open(&path);
+        wal.append(&[insert(1.)]).unwrap();
+        let end = wal.bytes;
+        // The WAL contains a typed INSERT but no corresponding table.
+        assert!(wal.verify(&crate::State::default()).is_err());
+        assert!(wal.append(&[insert(2.)]).is_err());
+        assert_eq!(wal.file.metadata().unwrap().len(), end);
+        drop(wal);
+        assert!(crate::Database::verify_file(&path).is_err());
+    }
+
+    #[test]
     fn failed_truncation_disallows_further_writes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.db");
@@ -615,6 +767,7 @@ mod tests {
         let mut wal = Wal {
             file: File::open(&path).unwrap(), // read-only to force both I/O failures
             bytes: MAGIC.len() as u64,
+            recovered_tail: None,
             poisoned: false,
             stats: CommitStats::default(),
         };

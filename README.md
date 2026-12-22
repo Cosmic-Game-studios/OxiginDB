@@ -1,8 +1,8 @@
 <h1 align="center"><img src="docs/oxigindb.svg" width="100%" alt="OxiginDB — A local database written in Rust"></h1>
 
 <p align="center">
-  <strong>v0.6.0 · Pre-Preview</strong> &nbsp;·&nbsp;
-  <a href="https://github.com/Cosmic-Game-studios/OxiginDB/releases/download/v0.6.0-pre-preview/OxiginDB-0.6.0-pre-preview-Windows-x64.zip"><strong>Download for Windows x64</strong></a> &nbsp;·&nbsp;
+  <strong>v0.7.0 · Pre-Preview</strong> &nbsp;·&nbsp;
+  <a href="https://github.com/Cosmic-Game-studios/OxiginDB/releases/download/v0.7.0-pre-preview/OxiginDB-0.7.0-pre-preview-Windows-x64.zip"><strong>Download for Windows x64</strong></a> &nbsp;·&nbsp;
   <a href="#build-from-source">Build from source</a> &nbsp;·&nbsp;
   <a href="docs/Architecture.md">Architecture</a> &nbsp;·&nbsp;
   <a href="LICENSE">MIT license</a>
@@ -10,12 +10,46 @@
 
 **OxiginDB** stores SQL tables, JSON documents, expiring keys and vector collections in one local file. Explore an order history in your browser, chart sales in the desktop app or embed the same engine directly in a Rust program.
 
-> [!WARNING]
-> **Pre-Preview · Before alpha.** Expect bugs, including possible incorrect query results or data loss. There is no stable release yet. Use disposable test data only. File formats may change. Back up your files before upgrading.
+## 0.7.0 · Major security update
+
+**Protect the file, check its contents and rehearse a restore.** This release adds private file creation, encrypted backups, stronger access controls and a signed Windows update channel. OxiginDB is still **before alpha**. Critical data needs an independently tested recovery plan. This release has no production certification or guarantee against theft or data loss.
+
+| What changed | What to do |
+| --- | --- |
+| [Private files](docs/FilePermissions.md) | New database and backup files restrict access to the creating user on supported Windows and Unix volumes. Review existing file permissions separately. |
+| [Encrypted backups](docs/EncryptedBackups.md) | Create an authenticated `.oxbak` with a passphrase. Keep a separate offline copy and protect the passphrase independently. Live databases and temporary snapshots remain plaintext. |
+| [Automatic Web backups](WEB.md#schedule-encrypted-backups) | Configure a private destination and passphrase once. Web backs up the startup database and selected managed databases at launch and on a schedule. Monitor the folder limit. |
+| [Integrity and recovery](docs/Durability.md) | Check a closed file with `oxigindb verify`. Classic preserves interrupted transaction tails before trimming. Paged checks page integrity on open, which can increase startup time. |
+| [Access controls](SECURITY.md) | Use short-lived API keys, expire inactive Web sessions and end other sessions. The local TCP server now requires a read token and a separate credential to enable writes. |
+| [Automatic security updates](docs/SecurityUpdates.md) | The official Windows x64 package checks for signed fixes on launch and every six hours while running. Close and reopen programs to finish pending updates. |
+
+### Try a restore with disposable data
+
+Run these commands from a new, writable folder in the Windows distribution. Choose a long, unique passphrase when asked. Reuse that same passphrase to verify and restore the backup.
+
+```powershell
+.\oxigindb.exe create-paged demo.oxdb 16
+.\oxigindb.exe --db demo.oxdb --file examples/quickstart.sql
+.\oxigindb.exe backup demo.oxdb demo.oxbak
+.\oxigindb.exe verify-backup demo.oxbak
+.\oxigindb.exe restore demo.oxbak recovered.oxdb
+.\oxigindb.exe verify recovered.oxdb
+.\oxigindb.exe --db recovered.oxdb --sql "SELECT COUNT(*) FROM readings"
+```
+
+Expect **three readings**. Restore requires a new file name. For unattended operation, review the [backup setup and capacity limits](WEB.md#schedule-encrypted-backups).
+
+### How security fixes reach you
+
+GitHub Dependabot proposes fixes for reported dependency issues. A restricted workflow can merge qualifying patch-only changes after checks pass. The release pipeline tests the merged revision on Windows and Linux, builds the Windows distribution and signs its executable manifest. Each installed updater verifies the signature and the expected bytes before replacing an application. Larger upgrades, changes to application code and failed checks require review.
+
+**Upgrading from 0.6 or earlier** requires one manual installation of [the Windows package](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.7.0-pre-preview). Keep the entire folder together. Follow the [update guide](docs/SecurityUpdates.md) for verification, offline operation and disabling outbound checks.
+
+[Report a security issue privately](https://github.com/Cosmic-Game-studios/OxiginDB/security/advisories/new) · [Security policy](SECURITY.md) · [Release history](CHANGELOG.md)
 
 ## Will development continue?
 
-**I will keep developing OxiginDB only if there is clear community interest.** Maintaining a database takes time and money. I publish my projects early to find out who would actually use them. If OxiginDB gets too little attention or feedback to justify that work, I will stop development. I cannot promise future releases or ongoing support.
+**I will keep developing OxiginDB only if there is clear community interest.** Maintaining a database takes time and money. I publish my projects early to find out who would actually use them. If OxiginDB gets too little attention or feedback to justify that work, I will stop development. Automated security updates depend on the repository and release infrastructure remaining active. I cannot promise future releases or ongoing support.
 
 If OxiginDB would help you, **[tell me what you would use it for](https://github.com/Cosmic-Game-studios/OxiginDB/issues/new?template=use_case.yml)**. A concrete example is especially helpful. Stars, reactions to existing issues, bug reports and pull requests also help me gauge interest.
 
@@ -23,7 +57,7 @@ If OxiginDB would help you, **[tell me what you would use it for](https://github
 
 [![The SQL workspace, table search and order results in OxiginDB Web](docs/Web-demo.png)](WEB.md#work-with-your-results)
 
-## New in 0.6.0
+## Explore the workspace
 
 **Press Ctrl+K in Web or Studio** to find a table, switch tabs or start a query. Press **Ctrl+G** to move into results, then use the arrow keys to select a cell. **Enter** opens the full row. [Web shortcuts](WEB.md#keyboard-shortcuts) · [Studio commands](docs/Studio.md#find-an-action-table-or-open-tab)
 
@@ -71,7 +105,7 @@ If OxiginDB would help you, **[tell me what you would use it for](https://github
 
 ## Start here
 
-Extract the [Windows package](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.6.0-pre-preview) into a writable folder. Pick the interface you want to explore. The MCP process connects to the running Web server.
+Extract the [Windows package](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.7.0-pre-preview) into a writable folder. Pick the interface you want to explore. The MCP process connects to the running Web server.
 
 | Interface | Start | Try this first |
 | --- | --- | --- |
@@ -79,7 +113,7 @@ Extract the [Windows package](https://github.com/Cosmic-Game-studios/OxiginDB/re
 | [Studio](docs/Studio.md) | Open `OxiginStudio.exe` | Choose **Revenue by city**, run the query with **Ctrl+Enter** and select **Chart**. |
 | [CLI](CLI.md) | Open PowerShell in the extracted folder | Run the in-memory example below. Add `--json` for script-friendly output. |
 
-The browser opens a local Admin session. Keep the Web console open and keep its tokens private. Studio and Web start with separate sample databases. For Classic files, close the file in one program before opening it in another.
+The browser opens a local Admin session. Use `OxiginWeb --no-token-log` to suppress console credentials. Keep the Web console open and keep its tokens private. Studio and Web start with separate sample databases. For Classic files, close the file in one program before opening it in another.
 
 <details>
 <summary><strong>See Studio in dark mode</strong> · SQL editor, schema explorer and charts</summary>
@@ -189,7 +223,7 @@ cargo run --release --locked --no-default-features -- --memory --file examples/q
 | --- | --- |
 | Run the browser app | `cargo run --release --locked --no-default-features --features web,mysql --bin OxiginWeb` |
 | Run the desktop app | `cargo run --release --locked --bin OxiginStudio` |
-| Build all seven applications | `cargo build --release --locked` |
+| Build all eight applications | `cargo build --release --locked` |
 | Run the test suite | `cargo test --release --locked` |
 | Browse the Rust API locally | `cargo doc --locked --no-default-features --no-deps --lib --open` |
 

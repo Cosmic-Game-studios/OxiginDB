@@ -1,4 +1,4 @@
-# OxiginMCP · v0.6.0 · Pre-Preview
+# OxiginMCP · v0.7.0 · Pre-Preview
 
 OxiginMCP connects a coding agent to the OxiginWeb database bound to its key. The agent starts a local Rust process over [MCP stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports). OxiginWeb owns the database file. Leave it running while the agent works.
 
@@ -88,7 +88,7 @@ A busy writer produces a tool error with HTTP 409 and no change. OxiginMCP does 
 ## Operation and limits
 
 - The only upstream address is `http://127.0.0.1:7433/api/v1/`. Change the port with `OXIGIN_API_PORT`. Proxies and redirects are disabled. Use a trusted local machine and verify the server on that port.
-- UI-created keys last until revocation or server shutdown. After restarting Web, create a fresh key and reconnect the agent. For unattended startup, OxiginWeb also accepts `OXIGIN_API_KEY` for reads and `OXIGIN_WRITE_KEY` for writes on its initial database. Generate separate keys with `OxiginWeb --generate-key` and protect the output.
+- UI-created keys expire after 1 hour, 24 hours (default) or 7 days, or earlier on revocation or server shutdown. Environment keys expire seven days after launch. After restarting Web, create a fresh key and reconnect the agent. For unattended startup, OxiginWeb also accepts `OXIGIN_API_KEY` for reads and `OXIGIN_WRITE_KEY` for writes on its initial database. Generate separate keys with `OxiginWeb --generate-key` and protect the output.
 - The [initialization handshake](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) negotiates 2025-11-25, 2025-06-18, 2025-03-26 or 2024-11-05. Send `notifications/initialized` before listing or calling tools. The server handles one request at a time. It supports ping and [MCP tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools), without resources, prompts or background tasks. Modern clients receive structured JSON alongside the text result.
 - Limits are 1 MiB per incoming line including the newline, 128 KiB of UTF-8 SQL per call, 1 MiB per API response and 4 MiB per outgoing MCP message. For a snapshot, all queries share the SQL budget and the response budget. Reduce columns or page with a deterministic `ORDER BY`, `LIMIT` and `OFFSET`.
 - The connection timeout is 2 seconds and the HTTP request timeout is 20 seconds. An interrupted or timed-out call may still have committed. Verify the database before retrying a write. Closing stdin ends the process after the current call.

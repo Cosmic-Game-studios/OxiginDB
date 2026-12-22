@@ -2,7 +2,9 @@
 //! All SQL, permissions, view state and database access stay in Rust.
 
 mod api;
+mod backup;
 mod catalog;
+mod security;
 mod workspace;
 
 use axum::{
@@ -35,7 +37,8 @@ const ROW_PROBE: usize = ROW_LIMIT + 1;
 const MAX_SESSIONS: usize = 32;
 const IDLE: Duration = Duration::from_secs(3600);
 const BOOT_WINDOW: Duration = Duration::from_secs(60);
-const HELP: &str = "OxiginWeb [--db PATH] [--port 7433] [--no-open]\n\
+const HELP: &str = "OxiginWeb [--db PATH] [--port 7433] [--no-open] [--no-token-log]\n\
+    --no-token-log  Hide role tokens. Optionally supply OXIGIN_ADMIN_TOKEN and OXIGIN_VIEWER_TOKEN.\n\
     OxiginWeb --generate-key   Print one new API key and exit.\n\
     Default database: Daten/Web.oxdb next to the executable. Use port 0 for an available port.";
 
@@ -67,6 +70,7 @@ fn matches_secret(expected: &str, value: &str) -> bool {
 
 struct Session {
     admin: bool,
+    deadline: Instant,
     state: Mutex<Active>,
 }
 
@@ -88,6 +92,8 @@ struct Server {
     viewer: String,
     bootstrap: Mutex<Option<(Instant, String)>>,
     sessions: Mutex<Sessions>,
+    attempts: Mutex<security::Attempts>,
+    backups: backup::Status,
     slots: Arc<Semaphore>,
     transfer_slots: Arc<Semaphore>,
 }
@@ -101,6 +107,7 @@ impl Server {
         path: &std::path::Path,
         port: u16,
         auto_login: Option<String>,
+        tokens: security::Tokens,
     ) -> Result<App, String> {
         let host = if port == 80 {
             "127.0.0.1".into()
@@ -114,10 +121,12 @@ impl Server {
             origin: format!("http://{host}"),
             host,
             cookie: format!("oxigin_{port}"),
-            admin: secret()?,
-            viewer: secret()?,
+            admin: tokens.admin,
+            viewer: tokens.viewer,
             bootstrap: Mutex::new(auto_login.map(|s| (Instant::now(), s))),
             sessions: Mutex::new(HashMap::new()),
+            attempts: Default::default(),
+            backups: Default::default(),
             slots: Arc::new(Semaphore::new(8)),
             transfer_slots: Arc::new(Semaphore::new(2)),
         }))
@@ -140,9 +149,8 @@ impl Server {
         let id = self.cookie_id(headers)?;
         let mut sessions = self.sessions.lock().ok()?;
         let now = Instant::now();
-        sessions.retain(|_, (expiry, _)| *expiry > now);
-        let (expiry, session) = sessions.get_mut(id)?;
-        *expiry = now + IDLE;
+        sessions.retain(|_, (expiry, s)| *expiry > now && s.deadline > now);
+        let (_, session) = sessions.get(id)?;
         Some(Arc::clone(session))
     }
 
@@ -163,7 +171,7 @@ impl Server {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         let now = Instant::now();
-        sessions.retain(|_, (expiry, _)| *expiry > now);
+        sessions.retain(|_, (expiry, s)| *expiry > now && s.deadline > now);
         if let Some(old) = self.cookie_id(headers) {
             sessions.remove(old);
         }
@@ -178,6 +186,7 @@ impl Server {
         workspace.catalog(self.catalog.primary.clone(), Vec::new());
         let session = Arc::new(Session {
             admin,
+            deadline: now + security::ABSOLUTE,
             state: Mutex::new(Active {
                 db: self.db.clone(),
                 name: self.catalog.primary.clone(),
@@ -226,6 +235,12 @@ fn one<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
 fn check_request(app: &Server, req: &Request) -> Result<(), StatusCode> {
     let headers = req.headers();
     let api = req.uri().path().starts_with("/api/v1/");
+    if !api
+        && req.uri().query().is_some()
+        && (req.method() != Method::GET || req.uri().path() != "/")
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     if one(headers, "host") != Some(&app.host)
         || req
             .uri()
@@ -337,18 +352,29 @@ async fn login(
 ) -> Result<Response, StatusCode> {
     let fields = form(req).await?;
     let token = fields.get("token").map_or("", |s| s.trim());
-    let admin = matches_secret(&app.admin, token);
-    let viewer = matches_secret(&app.viewer, token);
-    if !admin && !viewer {
-        return Ok((
+    let result = app
+        .attempts
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .check(&app.admin, &app.viewer, token, Instant::now());
+    match result {
+        Ok(Some(admin)) => Ok(app.sign_in(&headers, admin)),
+        Ok(None) => Ok((
             StatusCode::UNAUTHORIZED,
             Html(workspace::login(
-                "Invalid token. Use a token from the current server window.",
+                "Invalid token. Check the current server credentials.",
             )),
         )
-            .into_response());
+            .into_response()),
+        Err(seconds) => Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, seconds.to_string())],
+            Html(workspace::login(&format!(
+                "Too many attempts. Try again in {seconds} seconds."
+            ))),
+        )
+            .into_response()),
     }
-    Ok(app.sign_in(&headers, admin))
 }
 
 async fn page(
@@ -356,6 +382,12 @@ async fn page(
     headers: HeaderMap,
     Query(Fields(fields)): Query<Fields>,
 ) -> Response {
+    if fields
+        .keys()
+        .any(|key| !matches!(key.as_str(), "page" | "flow"))
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let Some(session) = app.lookup(&headers) else {
         return Html(workspace::login("")).into_response();
     };
@@ -413,18 +445,38 @@ async fn handle(
     let result = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let mut state = session.state.lock().ok()?;
-        if post {
-            if !fields
+        if post
+            && !fields
                 .get("csrf")
                 .is_some_and(|s| matches_secret(&state.csrf, s))
-            {
-                return Some(Err((
-                    StatusCode::FORBIDDEN,
-                    "This page is out of date. Reload the workspace to continue.",
-                )
-                    .into_response()));
-            }
+        {
+            return Some(Err((
+                StatusCode::FORBIDDEN,
+                "This page is out of date. Reload the workspace to continue.",
+            )
+                .into_response()));
+        }
+        let Some(count) = app.touch(&session) else {
+            return Some(Err((
+                StatusCode::UNAUTHORIZED,
+                Html(workspace::login("Session expired. Sign in again.")),
+            )
+                .into_response()));
+        };
+        if post {
             match fields.get("action").map(String::as_str) {
+                Some("end_others") => {
+                    if !session.admin || fields.get("confirm").map(String::as_str) != Some("end") {
+                        return Some(Err(StatusCode::FORBIDDEN.into_response()));
+                    }
+                    let mut sessions = app.sessions.lock().ok()?;
+                    if !sessions.values().any(|(_, s)| Arc::ptr_eq(s, &session)) {
+                        return Some(Err(StatusCode::UNAUTHORIZED.into_response()));
+                    }
+                    sessions.retain(|_, (_, s)| Arc::ptr_eq(s, &session));
+                    state.workspace.managed("end_others", Ok(None));
+                    return Some(Ok(Reply::Redirect));
+                }
                 Some("create_table") if !session.admin => {
                     return Some(Err(StatusCode::FORBIDDEN.into_response()));
                 }
@@ -453,7 +505,7 @@ async fn handle(
                     let result = match action {
                         "api_issue" => app
                             .keys
-                            .issue(&state.name, &state.db, field("scope"))
+                            .issue(&state.name, &state.db, field("scope"), field("ttl"))
                             .map(Some),
                         "api_revoke" => app.keys.revoke(&state.db, field("key_id")).map(|()| None),
                         "database_trash" if name.is_empty() || name != field("confirm") => {
@@ -524,6 +576,15 @@ async fn handle(
             }
             let name = state.name.clone();
             state.workspace.catalog(name, list);
+            state.workspace.security(
+                count,
+                session
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs()
+                    .div_ceil(60),
+                &app.backups,
+            );
             if session.admin {
                 let keys = app.keys.list(&state.db);
                 state
@@ -596,6 +657,7 @@ async fn run() -> Result<(), String> {
     let mut path = None;
     let mut port = 7433;
     let mut open = true;
+    let mut hidden = false;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -612,6 +674,7 @@ async fn run() -> Result<(), String> {
                 return Ok(());
             }
             Some("--no-open") => open = false,
+            Some("--no-token-log") => hidden = true,
             Some("--db") => path = Some(PathBuf::from(args.next().ok_or(HELP)?)),
             Some("--port") => {
                 port = args
@@ -622,6 +685,8 @@ async fn run() -> Result<(), String> {
             _ => return Err(HELP.into()),
         }
     }
+    let tokens = security::Tokens::load(hidden)?;
+    let backups = backup::Schedule::from_env()?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .await
         .map_err(|e| format!("Cannot listen on 127.0.0.1:{port} ({e}). Choose another --port."))?;
@@ -650,16 +715,30 @@ async fn run() -> Result<(), String> {
         Database::open(&path)?
     };
     let bootstrap = open.then(secret).transpose()?;
-    let app = Server::new(db, &path, port, bootstrap.clone())?;
-    app.keys.startup(&app.catalog.primary, &app.db)?;
+    let app = Server::new(db, &path, port, bootstrap.clone(), tokens)?;
+    app.keys
+        .startup(&app.catalog.primary, &app.db, [&app.admin, &app.viewer])?;
+    Server::cleanup(&app);
+    if let Some(schedule) = backups {
+        schedule.start(&app);
+    }
     println!(
-        "OxiginDB Web {RELEASE}\nWorkspace       {}/\nDatabase        {}\nStorage         {}\n\nKeep these tokens private. They change after restart.\nAdmin token:  {}\nViewer token: {}\n\nPress Ctrl+C to stop the server.",
+        "OxiginDB Web {RELEASE}\nWorkspace       {}/\nDatabase        {}\nStorage         {}\n",
         app.origin,
         path.display(),
         catalog::storage_label(&app.db),
-        app.admin,
-        app.viewer
     );
+    if hidden {
+        println!(
+            "Role tokens hidden. Use your configured credentials or the automatic browser session."
+        );
+    } else {
+        println!(
+            "Keep these tokens private. They change after restart.\nAdmin token:  {}\nViewer token: {}",
+            app.admin, app.viewer
+        );
+    }
+    println!("\nPress Ctrl+C to stop the server.");
     if let Some(code) = bootstrap {
         let url = format!("{}/bootstrap/{code}", app.origin);
         tokio::task::spawn_blocking(move || {
@@ -675,6 +754,8 @@ async fn run() -> Result<(), String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    #[cfg(all(feature = "updates", windows, target_arch = "x86_64", not(test)))]
+    oxigindb::updates::start();
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -703,6 +784,7 @@ mod tests {
             path,
             listener.local_addr().unwrap().port(),
             Some("once".into()),
+            security::Tokens::new(None, None).unwrap(),
         )
         .unwrap();
         let routes = router(app.clone());
@@ -778,8 +860,8 @@ mod tests {
         db.execute("CREATE TABLE t(id INT PRIMARY KEY);INSERT INTO t VALUES(1),(2)")
             .unwrap();
         let app = start_with_path(&path).await;
-        let reader = app.keys.issue("shared", &db, "read").unwrap();
-        let writer = app.keys.issue("shared", &db, "write").unwrap();
+        let reader = app.keys.issue("shared", &db, "read", "1").unwrap();
+        let writer = app.keys.issue("shared", &db, "write", "1").unwrap();
         let insert = Some(r#"{"sql":"INSERT INTO t VALUES (3)","nowait":true}"#);
         assert_eq!(api_http(&app, "execute", &reader, insert, "").await.0, 403);
         assert_eq!(
@@ -818,8 +900,8 @@ mod tests {
     #[tokio::test]
     async fn rest_scopes_apply_to_the_entire_batch_and_vectors() {
         let app = start().await;
-        let reader = app.keys.issue("memory", &app.db, "read").unwrap();
-        let writer = app.keys.issue("memory", &app.db, "write").unwrap();
+        let reader = app.keys.issue("memory", &app.db, "read", "24").unwrap();
+        let writer = app.keys.issue("memory", &app.db, "write", "24").unwrap();
         for bad in ["", &app.admin, &app.viewer, &secret().unwrap()] {
             assert_eq!(api_http(&app, "schema", bad, None, "").await.0, 401);
         }
@@ -900,7 +982,7 @@ mod tests {
     #[tokio::test]
     async fn rest_reports_when_the_sql_row_ceiling_makes_total_a_lower_bound() {
         let app = start().await;
-        let reader = app.keys.issue("memory", &app.db, "read").unwrap();
+        let reader = app.keys.issue("memory", &app.db, "read", "168").unwrap();
         let rows = (0..1005)
             .map(|id| format!("({id})"))
             .collect::<Vec<_>>()
@@ -1406,6 +1488,103 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn queries_cannot_carry_credentials_and_signins_are_throttled() {
+        let app = start().await;
+        for path in ["/?token=x", "/?%74oken=x", "/bootstrap/once?key=x"] {
+            assert!(send(&app, path, "", None).await.starts_with("HTTP/1.1 400"));
+        }
+        let admin = format!("token={}", app.admin);
+        assert!(
+            send(&app, "/login?token=x", "", Some(&admin))
+                .await
+                .starts_with("HTTP/1.1 400")
+        );
+        let key = app.keys.issue("memory", &app.db, "read", "1").unwrap();
+        assert_eq!(api_http(&app, "status?key=x", &key, None, "").await.0, 400);
+        for _ in 0..5 {
+            assert!(
+                send(&app, "/login", "", Some("token=wrong"))
+                    .await
+                    .starts_with("HTTP/1.1 401")
+            );
+        }
+        let blocked = send(&app, "/login", "", Some(&admin)).await;
+        assert!(blocked.starts_with("HTTP/1.1 429"));
+        assert!(blocked.contains("retry-after:") && !blocked.contains(&app.admin));
+        assert!(app.sessions.lock().unwrap().is_empty());
+        // A later valid form works once the rolling window clears.
+        let later = Instant::now() + Duration::from_secs(60);
+        assert_eq!(
+            app.attempts
+                .lock()
+                .unwrap()
+                .check(&app.admin, &app.viewer, &app.admin, later),
+            Ok(Some(true))
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_have_a_hard_deadline_and_only_admin_can_end_others() {
+        let app = start().await;
+        let boot = send(&app, "/bootstrap/once", "", None).await;
+        let login = send(&app, "/login", "", Some(&format!("token={}", app.viewer))).await;
+        let (a, v) = (cookie(&boot), cookie(&login));
+        let code = |cookie| session(&app, cookie).state.lock().unwrap().csrf.clone();
+        let other = session(&app, v);
+        let page = send(&app, "/?page=agents", a, None).await;
+        assert!(
+            page.contains("Browser sessions")
+                && page.contains("2/32")
+                && page.contains("Encrypted backups")
+        );
+        let page = send(&app, "/?page=agents", v, None).await;
+        assert!(!page.contains("end_others") && !page.contains("Encrypted backups"));
+        for (cookie, csrf, confirm) in [(v, code(v), "end"), (a, code(a), ""), (a, code(v), "end")]
+        {
+            let post = format!("action=end_others&csrf={csrf}&confirm={confirm}");
+            assert!(
+                send(&app, "/", cookie, Some(&post))
+                    .await
+                    .starts_with("HTTP/1.1 403")
+            );
+        }
+        assert_eq!(app.sessions.lock().unwrap().len(), 2);
+        let post = format!("action=end_others&csrf={}&confirm=end", code(a));
+        assert!(
+            send(&app, "/", a, Some(&post))
+                .await
+                .starts_with("HTTP/1.1 303")
+        );
+        assert_eq!(app.sessions.lock().unwrap().len(), 1);
+        assert!(app.touch(&other).is_none());
+        let id = a.split_once('=').unwrap().1;
+        {
+            let mut active = app.sessions.lock().unwrap();
+            let (expires, session) = active.get_mut(id).unwrap();
+            // Idle deadline is still in the future, absolute deadline has passed.
+            assert!(*expires > Instant::now());
+            Arc::get_mut(session).unwrap().deadline = Instant::now();
+        }
+        assert!(
+            send(&app, "/", a, Some(&post))
+                .await
+                .starts_with("HTTP/1.1 401")
+        );
+        assert!(app.sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn manual_roles_need_distinct_valid_tokens() {
+        let token = secret().unwrap();
+        assert!(security::Tokens::new(Some("short".into()), None).is_err());
+        assert!(security::Tokens::new(Some(token.clone()), Some(token.clone())).is_err());
+        assert!(security::Tokens::new(Some("g".repeat(64)), None).is_err());
+        let manual = security::Tokens::new(None, Some(token.clone())).unwrap();
+        assert_eq!(manual.viewer, token);
+        assert_ne!(manual.admin, manual.viewer);
+    }
+
     #[test]
     fn requests_require_exact_host_same_origin_and_form_encoding() {
         let app = Server::new(
@@ -1413,6 +1592,7 @@ mod tests {
             std::path::Path::new("memory.oxdb"),
             7433,
             None,
+            security::Tokens::new(None, None).unwrap(),
         )
         .unwrap();
         let request = || {

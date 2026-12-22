@@ -76,6 +76,8 @@ fn window_title() -> String {
 }
 
 fn main() {
+    #[cfg(all(feature = "updates", windows, target_arch = "x86_64", not(test)))]
+    oxigindb::updates::start();
     let size = [1320., 850.];
     #[cfg(feature = "screenshot")]
     let size = if std::env::var("OXIGIN_VIEW")

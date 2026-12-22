@@ -20,6 +20,9 @@ pub mod analytics;
 mod batch;
 mod cache;
 mod commit;
+#[cfg(feature = "updates")]
+#[doc(hidden)]
+pub mod updates;
 pub use batch::SqlBatch;
 pub use wal::CommitStats;
 pub mod engine;
@@ -31,9 +34,12 @@ mod paged;
 pub use paged::{ReadSnapshot, WriteIntent};
 pub mod parser;
 mod prepared;
+#[doc(hidden)]
+pub mod private_file;
 pub mod query;
 mod rows;
 mod snapshot;
+pub mod vault;
 pub mod vector;
 pub mod wal;
 pub use prepared::Prepared;
@@ -86,7 +92,8 @@ impl Database {
         }
     }
 
-    /// Open an existing database or initialize a missing or empty file.
+    /// Open an existing database or create a missing file. An existing
+    /// zero-byte file may have been truncated and is never initialized.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         Self::open_with(path.as_ref(), OpenMode::OpenOrCreate)
     }
@@ -359,21 +366,22 @@ mod file_tests {
     }
 
     #[test]
-    fn open_still_initializes_missing_and_empty_files() {
+    fn open_only_initializes_missing_files() {
         let dir = tempfile::tempdir().unwrap();
         let empty = dir.path().join("empty.oxdb");
         fs::write(&empty, []).unwrap();
-        for file in [empty, dir.path().join("missing.oxdb")] {
-            drop(Database::open(&file).unwrap());
-            assert!(
-                Database::open_existing(&file)
-                    .unwrap()
-                    .schema()
-                    .unwrap()
-                    .tables
-                    .is_empty()
-            );
-        }
+        assert!(Database::open(&empty).is_err());
+        assert_eq!(fs::metadata(empty).unwrap().len(), 0);
+        let file = dir.path().join("missing.oxdb");
+        drop(Database::open(&file).unwrap());
+        assert!(
+            Database::open_existing(&file)
+                .unwrap()
+                .schema()
+                .unwrap()
+                .tables
+                .is_empty()
+        );
     }
 
     #[test]

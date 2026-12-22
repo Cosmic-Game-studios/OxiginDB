@@ -1,26 +1,33 @@
 //! Local machine API. Browser sessions and their login tokens never authorize API requests.
 use super::{
     App, Database, Method, RELEASE, ROW_LIMIT, ROW_PROBE, Request, Response, State, StatusCode,
-    matches_secret, one, secret, web_batch,
+    one, secret, web_batch,
 };
 use axum::{Json, body::to_bytes, response::IntoResponse};
 use oxigindb::{SqlBatch, Value};
 use serde::Deserialize;
 use serde_json::{Value as Data, json};
-use std::sync::{Arc, Mutex};
+use sha2::{Digest, Sha256};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_KEYS: usize = 64;
 const LOCKED: &str = "Key store unavailable.";
 
 struct Key {
-    id: String,
-    token: String,
+    digest: [u8; 32],
+    until: Instant,
     grant: Grant,
     startup: bool,
 }
 #[derive(Clone)]
 struct Grant {
+    id: String,
     database: String,
     db: Arc<Database>,
     write: bool,
@@ -35,18 +42,24 @@ pub struct Summary {
     pub id: String,
     pub scope: &'static str,
     pub startup: bool,
+    pub minutes_left: u64,
 }
 #[derive(Default)]
 pub struct Keys(Mutex<Vec<Key>>);
 
 impl Keys {
-    pub fn startup(&self, name: &str, db: &Arc<Database>) -> Result<(), String> {
+    pub fn startup(&self, name: &str, db: &Arc<Database>, login: [&str; 2]) -> Result<(), String> {
         for (variable, write) in [("OXIGIN_API_KEY", false), ("OXIGIN_WRITE_KEY", true)] {
             if let Some(value) = std::env::var_os(variable) {
-                let key = value
-                    .into_string()
-                    .map_err(|_| format!("Invalid {variable}."))?;
-                self.register(name, db, write, key, true)?;
+                let key = Zeroizing::new(
+                    value
+                        .into_string()
+                        .map_err(|_| format!("Invalid {variable}."))?,
+                );
+                if login.iter().any(|token| super::matches_secret(token, &key)) {
+                    return Err("Browser tokens and API keys must be distinct.".into());
+                }
+                self.register(name, db, write, &key, true, 168)?;
             }
         }
         Ok(())
@@ -57,8 +70,9 @@ impl Keys {
         name: &str,
         db: &Arc<Database>,
         write: bool,
-        token: String,
+        token: &str,
         startup: bool,
+        hours: u64,
     ) -> Result<(), String> {
         if token.len() != 64 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err(
@@ -67,17 +81,21 @@ impl Keys {
             );
         }
         let mut keys = self.0.lock().map_err(|_| LOCKED)?;
+        let now = Instant::now();
+        keys.retain(|k| k.until > now);
         if keys.len() >= MAX_KEYS {
             return Err("Revoke an unused API key before creating another.".into());
         }
-        if keys.iter().any(|k| matches_secret(&k.token, &token)) {
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        if keys.iter().any(|k| bool::from(k.digest.ct_eq(&digest))) {
             return Err("Use different API keys for read and write access.".into());
         }
         let id = secret()?[..16].to_owned();
         keys.push(Key {
-            id,
-            token,
+            digest,
+            until: now + Duration::from_secs(hours * 3600),
             grant: Grant {
+                id,
                 database: name.into(),
                 db: db.clone(),
                 write,
@@ -87,37 +105,57 @@ impl Keys {
         Ok(())
     }
 
-    pub fn issue(&self, name: &str, db: &Arc<Database>, scope: &str) -> Result<String, String> {
+    pub fn issue(
+        &self,
+        name: &str,
+        db: &Arc<Database>,
+        scope: &str,
+        ttl: &str,
+    ) -> Result<String, String> {
+        let hours = match ttl {
+            "1" => 1,
+            "" | "24" => 24,
+            "168" => 168,
+            _ => return Err("Select a key lifetime of 1 hour, 24 hours or 7 days.".into()),
+        };
         let write = match scope {
             "read" => false,
             "write" => true,
             _ => return Err("Choose read or write access.".into()),
         };
         let key = secret()?;
-        self.register(name, db, write, key.clone(), false)?;
+        self.register(name, db, write, &key, false, hours)?;
         Ok(key)
     }
 
     pub fn list(&self, db: &Arc<Database>) -> Result<Vec<Summary>, String> {
-        Ok(self
-            .0
-            .lock()
-            .map_err(|_| LOCKED)?
+        let mut keys = self.0.lock().map_err(|_| LOCKED)?;
+        let now = Instant::now();
+        keys.retain(|k| k.until > now);
+        Ok(keys
             .iter()
             .filter(|k| Arc::ptr_eq(&k.grant.db, db))
             .map(|k| Summary {
-                id: k.id.clone(),
+                id: k.grant.id.clone(),
                 scope: k.grant.scope(),
                 startup: k.startup,
+                minutes_left: k.until.duration_since(now).as_secs().div_ceil(60).max(1),
             })
             .collect())
+    }
+
+    pub fn prune(&self) {
+        if let Ok(mut keys) = self.0.lock() {
+            let now = Instant::now();
+            keys.retain(|k| k.until > now);
+        }
     }
 
     pub fn revoke(&self, db: &Arc<Database>, id: &str) -> Result<(), String> {
         let mut keys = self.0.lock().map_err(|_| LOCKED)?;
         let index = keys
             .iter()
-            .position(|k| k.id == id && Arc::ptr_eq(&k.grant.db, db))
+            .position(|k| k.grant.id == id && Arc::ptr_eq(&k.grant.db, db))
             .ok_or("Key no longer available.")?;
         keys.remove(index);
         Ok(())
@@ -128,13 +166,54 @@ impl Keys {
         if !scheme.eq_ignore_ascii_case("Bearer") || token.len() != 64 {
             return None;
         }
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         self.0
             .lock()
             .ok()?
             .iter()
-            .find(|key| matches_secret(&key.token, token))
+            .find(|key| key.until > Instant::now() && bool::from(key.digest.ct_eq(&digest)))
             .map(|k| k.grant.clone())
     }
+
+    fn active(&self, grant: &Grant) -> bool {
+        self.0.lock().is_ok_and(|keys| {
+            keys.iter()
+                .any(|k| k.grant.id == grant.id && k.until > Instant::now())
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn issued_keys_are_hashed_expire_and_release_their_database() {
+    let keys = Keys::default();
+    let db = Arc::new(Database::memory());
+    for ttl in ["0", "-1", "25", "9000"] {
+        assert!(keys.issue("db", &db, "read", ttl).is_err());
+    }
+    for (ttl, minutes) in [("", 1440), ("1", 60), ("24", 1440), ("168", 10080)] {
+        let key = keys.issue("db", &db, "write", ttl).unwrap();
+        let auth = format!("Bearer {key}");
+        let active = keys.authorize(&auth).unwrap();
+        assert!(keys.active(&active));
+        assert_eq!(keys.list(&db).unwrap()[0].minutes_left, minutes);
+        {
+            let mut list = keys.0.lock().unwrap();
+            let expected: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+            assert_eq!(list[0].digest, expected);
+            list[0].until = Instant::now();
+        }
+        assert!(!keys.active(&active));
+        assert!(keys.authorize(&auth).is_none());
+        assert!(keys.list(&db).unwrap().is_empty());
+    }
+    let startup = secret().unwrap();
+    keys.register("db", &db, false, &startup, true, 168)
+        .unwrap();
+    assert!(keys.register("db", &db, true, &startup, true, 168).is_err());
+    keys.0.lock().unwrap()[0].until = Instant::now();
+    keys.prune();
+    assert_eq!(Arc::strong_count(&db), 1);
 }
 
 pub fn error(status: StatusCode, message: &str) -> Response {
@@ -191,6 +270,10 @@ pub async fn handle(State(app): State<App>, req: Request) -> Response {
     };
     if method == Method::GET && !bytes.is_empty() {
         return error(StatusCode::BAD_REQUEST, "GET does not take a body.");
+    }
+    // A slow upload must not keep an expired or revoked grant alive.
+    if !app.keys.active(&grant) {
+        return error(StatusCode::UNAUTHORIZED, "A valid bearer key is required.");
     }
     let Ok(slot) = app.slots.clone().try_acquire_owned() else {
         return error(

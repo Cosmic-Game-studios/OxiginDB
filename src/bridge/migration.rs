@@ -1,11 +1,11 @@
 //! CLI for the shared source adapters. Plans contain metadata, never SQL to run.
 use oxigindb::migration::{Plan, Source, migrate, preview};
+use oxigindb::private_file;
 use std::{
     fs::File,
     io::{self, Read, Write},
     path::Path,
 };
-use tempfile::NamedTempFile;
 
 const LIMIT: usize = 32 * 1024 * 1024;
 const USAGE: &str = "Check migration arguments with OxiginBridge --help.";
@@ -86,7 +86,7 @@ fn save_plan(path: &Path, json: &str) -> Result<(), String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut tmp = NamedTempFile::new_in(dir).map_err(|_| "Cannot create a temporary plan.")?;
+    let mut tmp = private_file::tempfile_in(dir).map_err(|_| "Cannot create a temporary plan.")?;
     writeln!(tmp, "{json}")
         .and_then(|_| tmp.as_file().sync_all())
         .map_err(|_| "Cannot write the plan.")?;

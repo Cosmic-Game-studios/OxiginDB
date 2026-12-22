@@ -2,6 +2,7 @@
 //! versions and dropped objects. Only publish once the entire log is durable.
 
 use crate::*;
+#[cfg(test)]
 use tempfile::NamedTempFile;
 
 impl Database {
@@ -25,7 +26,7 @@ impl Database {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let temp = NamedTempFile::new_in(directory)
+        let temp = crate::private_file::tempfile_in(directory)
             .map_err(|e| format!("Could not create the temporary database ({e})"))?;
         let file = temp
             .reopen()
