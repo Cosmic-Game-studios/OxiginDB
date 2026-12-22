@@ -1,4 +1,4 @@
-OxiginDB v0.1.0 · Pre-Preview | Windows x64 Rust dependencies and build tools
+OxiginDB v0.1.1 · Pre-Preview | Windows x64 Rust dependencies and build tools
 Versions from Cargo.lock. License texts from local packages are grouped by number below.
 
 ab_glyph 0.2.32   Apache-2.0   1

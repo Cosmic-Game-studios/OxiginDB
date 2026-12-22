@@ -66,6 +66,115 @@ impl Harness {
 }
 
 #[test]
+fn preview_rolls_back_without_creating_a_runnable_history_item() {
+    let mut h = Harness::new();
+    for lang in [Lang::En, Lang::De] {
+        h.app.set_language(lang);
+        h.key(Modifiers::COMMAND, Key::T);
+        h.frame(vec![Event::Text("DELETE FROM kunden".into())]);
+        let before = h.app.log.len();
+        h.click(500., 324.);
+        h.wait();
+        assert!(h.tab().preview);
+        assert!(h.tab().result.as_ref().unwrap().is_ok());
+        assert_eq!(h.app.log.len(), before);
+        assert_eq!(
+            h.app.db.execute("SELECT * FROM kunden").unwrap().rows.len(),
+            24
+        );
+    }
+}
+
+#[test]
+fn keyboard_table_search_and_result_filter() {
+    let mut h = Harness::new();
+    h.key(Modifiers::COMMAND, Key::B);
+    h.key(Modifiers::COMMAND, Key::K);
+    assert!(h.app.sidebar);
+    h.frame(vec![Event::Text("KuN".into())]);
+    assert_eq!(h.app.search, "KuN");
+    h.key(Modifiers::NONE, Key::Enter);
+    h.wait();
+    assert_eq!(h.tab().title, "kunden");
+    assert_eq!(h.tab().order.len(), 24);
+    h.key(Modifiers::COMMAND, Key::F);
+    h.frame(vec![Event::Text("Hamburg".into())]);
+    assert_eq!(h.tab().order.len(), 3);
+    h.key(Modifiers::NONE, Key::Escape);
+    assert!(!h.tab().searching);
+    assert_eq!(h.tab().order.len(), 24);
+    h.key(Modifiers::COMMAND, Key::K);
+    h.key(Modifiers::NONE, Key::Escape);
+    assert!(h.app.search.is_empty());
+    h.key(Modifiers::NONE, Key::F6);
+    assert!(h.app.full);
+    h.key(Modifiers::COMMAND, Key::E);
+    assert!(!h.app.full);
+    assert!(h.ctx.memory(|m| m.has_focus(Id::new(("code", h.tab().id)))));
+    h.key(Modifiers::COMMAND, Key::W);
+    assert_eq!(h.app.tabs.len(), 2);
+}
+
+#[test]
+fn failed_save_preserves_unsaved_sql_and_empty_selection_never_runs_a_script() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tab = Tab::new(1, "Draft", "DELETE FROM orders");
+    tab.dirty = true;
+    tab.selection = Some(" \n ".into());
+    assert!(tab.runnable().is_empty());
+    assert!(
+        tab.save_to(&dir.path().join("draft.oxdb"), Lang::En)
+            .is_err()
+    );
+    assert!(tab.dirty);
+    let path = dir.path().join("draft.sql");
+    tab.save_to(&path, Lang::De).unwrap();
+    assert!(!tab.dirty);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), tab.text);
+}
+
+#[test]
+fn selection_indicator_fits_both_window_sizes_and_languages() {
+    let mut h = Harness::new();
+    for (width, height) in [(880., 590.), (1320., 850.)] {
+        for lang in [Lang::En, Lang::De] {
+            h.app.set_language(lang);
+            h.key(Modifiers::COMMAND, Key::E);
+            h.key(Modifiers::COMMAND, Key::A);
+            assert!(h.tab().selection.is_some());
+            let input = RawInput {
+                screen_rect: Some(rect(0., 0., width, height)),
+                ..Default::default()
+            };
+            let labels: Vec<_> = h
+                .ctx
+                .run(input, |ctx| h.app.show(ctx))
+                .shapes
+                .into_iter()
+                .filter_map(|s| {
+                    if let Shape::Text(t) = s.shape {
+                        Some((
+                            t.galley.text().to_owned(),
+                            Rect::from_min_size(t.pos, t.galley.size()).intersect(s.clip_rect),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let (indicator, area) = labels
+                .iter()
+                .find(|(t, _)| t.ends_with(lang.text(" selected", " markiert")))
+                .expect("selection count");
+            assert!(area.width() > 40.);
+            for (t, r) in &labels {
+                assert!(t == indicator || !area.intersects(*r), "Collision with {t}");
+            }
+        }
+    }
+}
+
+#[test]
 fn create_is_exclusive_and_starts_with_an_unexecuted_template() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("Atelier.oxdb");

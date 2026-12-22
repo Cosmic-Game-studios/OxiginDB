@@ -5,6 +5,11 @@ use crate::model::*;
 
 type Parsed<T> = Result<T, String>;
 
+// Keep parser recursion bounded independently from the depth of the AST.
+// The WAL also needs room for the surrounding statement and JSON wrappers.
+const MAX_CONDITION_DEPTH: u8 = 32;
+const MAX_LOGICAL_OPERATORS: usize = 48;
+
 /// Parse complete statements before any of the batch is executed.
 pub fn parse(sql: &str) -> Parsed<Vec<Statement>> {
     parse_batch(sql, None)
@@ -15,10 +20,9 @@ pub fn parse(sql: &str) -> Parsed<Vec<Statement>> {
 pub(crate) fn parse_prepared(sql: &str) -> Parsed<(Statement, Vec<usize>)> {
     let mut positions = Vec::new();
     let mut statements = parse_batch(sql, Some(&mut positions))?;
-    if statements.len() != 1 {
-        return Err("prepare requires exactly one SQL statement.".into());
-    }
-    let statement = statements.pop().unwrap();
+    let statement = statements
+        .pop()
+        .ok_or("prepare requires exactly one SQL statement.")?;
     if matches!(
         statement,
         Statement::Begin | Statement::Commit | Statement::Rollback
@@ -42,11 +46,17 @@ fn parse_batch(sql: &str, positions: Option<&mut Vec<usize>>) -> Parsed<Vec<Stat
         if p.eat(";")? {
             continue;
         }
+        if p.positions.is_some() && !statements.is_empty() {
+            return Err(p.error(
+                "prepare requires exactly one SQL statement. Prepare each statement separately",
+            ));
+        }
         statements.push(p.statement()?);
         if !p.token.is_empty() && !p.eat(";")? {
-            return Err(
-                p.error("Unexpected input. Expected a semicolon or the end of the statement")
-            );
+            return Err(p.error(format!(
+                "Unexpected {}. Expected a semicolon or the end of the statement",
+                p.found()
+            )));
         }
     }
     Ok(statements)
@@ -98,10 +108,39 @@ fn unquote(token: &str) -> String {
 
 impl<'s> Parser<'s> {
     fn error(&self, message: impl std::fmt::Display) -> String {
-        let prefix = &self.sql[..self.start];
-        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-        let col = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        self.error_at(self.start, message)
+    }
+
+    fn error_at(&self, offset: usize, message: impl std::fmt::Display) -> String {
+        let prefix = &self.sql[..offset];
+        let mut line = 1;
+        let mut line_start = 0;
+        for (i, newline) in prefix.match_indices(['\r', '\n']) {
+            // Treat CRLF as one line break while accepting standalone CR or LF.
+            if newline != "\n" || i == 0 || prefix.as_bytes()[i - 1] != b'\r' {
+                line += 1;
+            }
+            line_start = i + 1;
+        }
+        let col = prefix[line_start..].chars().count() + 1;
         format!("Line {line}, column {col}: {message}")
+    }
+
+    // Keep diagnostics short and avoid echoing the contents of text literals.
+    fn found(&self) -> String {
+        match self.token.chars().next() {
+            None => "end of input".into(),
+            Some('\'') => "a text literal".into(),
+            Some('"' | '`') => "a quoted identifier".into(),
+            Some(_) => {
+                let mut chars = self.token.chars();
+                let mut snippet: String = chars.by_ref().take(32).collect();
+                if chars.next().is_some() {
+                    snippet.push('…');
+                }
+                format!("'{}'", snippet.escape_debug())
+            }
+        }
     }
 
     fn bump(&mut self) -> Parsed<()> {
@@ -115,8 +154,11 @@ impl<'s> Parser<'s> {
                 let end = comment
                     .find("*/")
                     .ok_or_else(|| self.error("Unterminated block comment"))?;
-                if comment[..end].contains("/*") {
-                    return Err(self.error("Nested block comments are not supported"));
+                if let Some(inner) = comment[..end].find("/*") {
+                    return Err(self.error_at(
+                        self.start + 2 + inner,
+                        "Nested block comments are not supported",
+                    ));
                 }
                 self.start += end + 4;
             } else {
@@ -171,7 +213,7 @@ impl<'s> Parser<'s> {
         if self.eat(text)? {
             Ok(())
         } else {
-            Err(self.error(format!("Expected '{text}'")))
+            Err(self.error(format!("Expected '{text}', found {}", self.found())))
         }
     }
 
@@ -208,7 +250,7 @@ impl<'s> Parser<'s> {
         } else if self.is_ident() && !self.at("NULL") && !self.at("TRUE") && !self.at("FALSE") {
             self.token.to_lowercase()
         } else {
-            return Err(self.error("Expected an identifier"));
+            return Err(self.error(format!("Expected an identifier, found {}", self.found())));
         };
         self.bump()?;
         Ok(name)
@@ -262,6 +304,16 @@ impl<'s> Parser<'s> {
                 .map_err(|_| self.error("Invalid decimal number"))?;
             if !x.is_finite() {
                 return Err(self.error("Number out of range for REAL"));
+            }
+            // f64::from_str rounds very small values to zero. Reject a
+            // nonzero mantissa here so an equality filter cannot match zero.
+            if x == 0.0
+                && number
+                    .bytes()
+                    .take_while(|b| !matches!(b, b'e' | b'E'))
+                    .any(|b| matches!(b, b'1'..=b'9'))
+            {
+                return Err(self.error("Number too small for REAL. It would round to zero"));
             }
             Value::Real(x.into())
         } else {
@@ -324,24 +376,32 @@ impl<'s> Parser<'s> {
         if !self.eat("WHERE")? {
             return Ok(None);
         }
-        // Bound both the parser call stack and the serialized tree depth. A
-        // flat chain of ANDs also creates a recursive tree in the log.
-        let mut budget = 48;
+        // A flat chain of ANDs also creates a recursive tree in the log.
+        let mut budget = MAX_LOGICAL_OPERATORS;
         self.expression(0, 0, &mut budget).map(Some)
     }
 
+    fn logical_operator(&mut self, budget: &mut usize) -> Parsed<()> {
+        *budget = budget.checked_sub(1).ok_or_else(|| {
+            self.error(format!(
+                "Too many logical operators. Use at most {MAX_LOGICAL_OPERATORS} per WHERE clause"
+            ))
+        })?;
+        self.bump()
+    }
+
     fn expression(&mut self, min_precedence: u8, depth: u8, budget: &mut usize) -> Parsed<Expr> {
-        if depth > 32 {
-            return Err(self.error("Condition nested too deeply"));
+        if depth > MAX_CONDITION_DEPTH {
+            return Err(self.error(format!(
+                "Condition nested too deeply. Simplify the WHERE clause to {MAX_CONDITION_DEPTH} levels or fewer"
+            )));
         }
         let mut lhs = if self.eat("(")? {
             let inner = self.expression(0, depth + 1, budget)?;
             self.expect(")")?;
             inner
-        } else if self.eat("NOT")? {
-            *budget = budget
-                .checked_sub(1)
-                .ok_or_else(|| self.error("Too many logical operators"))?;
+        } else if self.at("NOT") {
+            self.logical_operator(budget)?;
             Expr::Not(Box::new(self.expression(3, depth + 1, budget)?))
         } else {
             self.comparison()?
@@ -357,10 +417,7 @@ impl<'s> Parser<'s> {
             if precedence < min_precedence {
                 break;
             }
-            *budget = budget
-                .checked_sub(1)
-                .ok_or_else(|| self.error("Too many logical operators"))?;
-            self.bump()?;
+            self.logical_operator(budget)?;
             let rhs = self.expression(precedence + 1, depth + 1, budget)?;
             lhs = if precedence == 2 {
                 Expr::And(Box::new(lhs), Box::new(rhs))
@@ -428,6 +485,7 @@ impl<'s> Parser<'s> {
         if self.eat("*")? {
             return Ok((None, "*".into()));
         }
+        let start = self.start;
         let name = self.ident()?;
         if self.eat("(")? {
             let agg = match name.as_str() {
@@ -436,7 +494,11 @@ impl<'s> Parser<'s> {
                 "min" => Agg::Min,
                 "max" => Agg::Max,
                 "avg" => Agg::Avg,
-                _ => return Err(self.error(format!("Unknown function '{name}'"))),
+                _ => {
+                    return Err(
+                        self.error_at(start, "Unknown function. Use COUNT, SUM, MIN, MAX or AVG")
+                    );
+                }
             };
             let column = if agg == Agg::Count && self.eat("*")? {
                 "*".into()
@@ -467,10 +529,11 @@ impl<'s> Parser<'s> {
     }
 
     fn order_item(&mut self) -> Parsed<(String, bool)> {
+        let start = self.start;
         let key = if self.token.starts_with(|c: char| c.is_ascii_digit()) {
             let position = self.unsigned()?;
             if position == 0 {
-                return Err(self.error("Column positions start at 1"));
+                return Err(self.error_at(start, "Column positions start at 1"));
             }
             position.to_string()
         } else {
@@ -478,7 +541,7 @@ impl<'s> Parser<'s> {
             if let Some(agg) = agg {
                 format!("{}({column})", format!("{agg:?}").to_ascii_uppercase())
             } else if column.ends_with('*') {
-                return Err(self.error("Expected a sort column"));
+                return Err(self.error_at(start, "Expected a sort column"));
             } else {
                 column
             }
@@ -778,7 +841,10 @@ impl<'s> Parser<'s> {
             self.eat("TRANSACTION")?;
             Ok(Statement::Rollback)
         } else {
-            Err(self.error("Unknown SQL statement"))
+            Err(self.error(format!(
+                "Unknown SQL statement starting with {}. Try SHOW TABLES",
+                self.found()
+            )))
         }
     }
 }
@@ -949,6 +1015,76 @@ mod tests {
         }
         let err = parse("SHOW TABLES;\nDESC ÜÄ ?").unwrap_err();
         assert!(err.starts_with("Line 2, column 9:"), "{err}");
+    }
+
+    #[test]
+    fn tiny_real_literals_never_match_zero_by_accident() {
+        let db = crate::Database::memory();
+        db.execute("CREATE TABLE t(x REAL); INSERT INTO t VALUES (0.0), (-0E+99), (5e-324)")
+            .unwrap();
+        for literal in ["1e-500", "-2.4e-324", "+.001E-900"] {
+            let sql = format!("DELETE FROM t WHERE x = {literal}");
+            let err = db.execute(&sql).unwrap_err();
+            assert!(err.contains("round to zero"), "{err}");
+            assert!(db.prepare(&sql).is_err());
+        }
+        assert_eq!(
+            db.execute("SELECT COUNT(*) FROM t WHERE x=0e-500")
+                .unwrap()
+                .rows,
+            vec![vec![Value::Int(2)]]
+        );
+        assert_eq!(
+            db.execute("SELECT x FROM t WHERE x>0").unwrap().rows,
+            vec![vec![Value::Real(f64::from_bits(1).into())]]
+        );
+    }
+
+    #[test]
+    fn diagnostics_point_to_the_bad_token_across_unicode_and_newlines() {
+        for newline in ["\r", "\n", "\r\n"] {
+            let sql = format!("-- ignored{newline}SHOW TABLES;{newline}DESC \"α🙂\" ?");
+            let message = parse(&sql).unwrap_err();
+            assert!(
+                message.starts_with("Line 3, column 11: Unexpected '?'"),
+                "{message}"
+            );
+        }
+        for (sql, location) in [
+            ("SELECT * FROM t ORDER BY 0 DESC", "Line 1, column 26:"),
+            ("SELECT\n  mystery(x) FROM t", "Line 2, column 3:"),
+            (
+                "SELECT * /* comment\n /* nested */ FROM t",
+                "Line 2, column 2:",
+            ),
+            ("INSERT INTO t VALUES (\n  'unclosed", "Line 2, column 3:"),
+        ] {
+            let err = parse(sql).unwrap_err();
+            assert!(err.starts_with(location), "{err}");
+        }
+        let err = parse_prepared("SHOW TABLES;\r\n  SELECT * FROM t").unwrap_err();
+        assert!(err.starts_with("Line 2, column 3:"), "{err}");
+    }
+
+    #[test]
+    fn diagnostics_bound_unknown_words_and_omit_literal_contents() {
+        let word = "λ".repeat(10_000);
+        let err = parse(&word).unwrap_err();
+        assert!(err.len() < 200 && err.contains("λλλ"), "{err}");
+        let err = parse("SHOW 'private value'").unwrap_err();
+        assert!(
+            err.contains("Expected 'TABLES'") && !err.contains("private value"),
+            "{err}"
+        );
+        assert!(parse("SELECT id").unwrap_err().contains("end of input"));
+    }
+
+    #[test]
+    fn nested_not_stops_at_the_parser_depth_boundary() {
+        let expression = |n| format!("SELECT * FROM t WHERE {}id=1", "NOT ".repeat(n));
+        assert!(parse(&expression(usize::from(MAX_CONDITION_DEPTH))).is_ok());
+        let err = parse(&expression(100_000)).unwrap_err();
+        assert!(err.contains("nested too deeply"), "{err}");
     }
 
     #[test]

@@ -254,6 +254,91 @@ fn competing_writers_persist_exactly_one_winner_and_its_audit_row() {
 }
 
 #[test]
+fn indexed_real_keys_reject_lossy_writes_and_keep_exact_integer_lookups() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("precision.oxdb");
+    let db = Database::create(&path).unwrap();
+    db.execute(
+        "
+        CREATE TABLE prices (id REAL PRIMARY KEY, code REAL NOT NULL);
+        CREATE UNIQUE INDEX uq ON prices(code);
+        INSERT INTO prices VALUES (9007199254740994,-9223372036854775808);
+    ",
+    )
+    .unwrap();
+    let bytes = db.schema().unwrap().bytes;
+    for sql in [
+        "INSERT INTO prices VALUES (7,8),(9007199254740993,9)",
+        "INSERT INTO prices VALUES (7,8),(9,-9007199254740993)",
+        "UPDATE prices SET id=9223372036854775807",
+        "DELETE FROM prices; INSERT INTO prices VALUES(1,9007199254740993)",
+    ] {
+        assert!(db.execute(sql).unwrap_err().contains("exactly"), "{sql}");
+    }
+    let update = db.prepare("UPDATE prices SET code=? WHERE id=?").unwrap();
+    assert!(
+        update
+            .execute(&db, &[Int(i64::MAX), Int(9007199254740994)])
+            .is_err()
+    );
+    let verify = |db: &Database| {
+        assert_eq!(db.schema().unwrap().bytes, bytes);
+        assert_eq!(db.schema().unwrap().tables[0].rows, 1);
+        for filter in ["id=9007199254740994", "code=-9223372036854775808"] {
+            let result = db
+                .execute(&format!("SELECT * FROM prices WHERE {filter}"))
+                .unwrap();
+            assert!(result.plan.contains("Index"));
+            assert_eq!(
+                result.rows,
+                vec![vec![
+                    Real(9007199254740994.0.into()),
+                    Real((i64::MIN as f64).into())
+                ]]
+            );
+        }
+    };
+    verify(&db);
+    drop(db);
+    verify(&Database::open_existing(path).unwrap());
+}
+
+#[test]
+fn legacy_log_preserves_rounded_reals_without_relaxing_new_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.oxdb");
+    // v0.1.0 stored integer operands in the log even when the target REAL
+    // column silently rounded them. Recreate those committed operations.
+    let mut wal = oxigindb::wal::Wal::open(&path, |_| unreachable!()).unwrap();
+    for batch in [
+        "CREATE TABLE t (id REAL PRIMARY KEY, amount REAL);
+         INSERT INTO t VALUES (9007199254740993,1), (2,3);
+         CREATE INDEX temp_key ON t(amount)",
+        "UPDATE t SET amount=-9007199254740993 WHERE id=9007199254740992;
+         DELETE FROM t WHERE amount=3;
+         DROP INDEX temp_key;
+         CREATE UNIQUE INDEX final_key ON t(amount);
+         CREATE TABLE tmp (x INT);
+         DROP TABLE tmp",
+    ] {
+        wal.append(&oxigindb::parser::parse(batch).unwrap())
+            .unwrap();
+    }
+    drop(wal);
+    let db = Database::open_existing(&path).unwrap();
+    let query = "SELECT id FROM t WHERE amount=-9007199254740992";
+    let result = db.execute(query).unwrap();
+    assert_eq!(result.rows, vec![vec![Real(9007199254740992.0.into())]]);
+    assert_eq!(db.schema().unwrap().tables[0].rows, 1);
+    assert!(db.execute("UPDATE t SET amount=9007199254740993").is_err());
+    db.execute("INSERT INTO t VALUES (2,3)").unwrap();
+    drop(db);
+    let db = Database::open_existing(path).unwrap();
+    assert_eq!(db.schema().unwrap().tables[0].rows, 2);
+    assert_eq!(db.execute(query).unwrap().rows, result.rows);
+}
+
+#[test]
 fn a_torn_final_commit_is_discarded_before_appending_again() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("torn.oxdb");

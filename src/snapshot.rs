@@ -24,10 +24,11 @@ impl Database {
             .unwrap_or(Path::new("."));
         let temp = NamedTempFile::new_in(directory)
             .map_err(|e| format!("Could not create the temporary database ({e})"))?;
+        let file = temp
+            .reopen()
+            .map_err(|e| format!("Could not reopen the temporary database ({e})"))?;
+        let mut wal = Wal::snapshot_writer(file, temp.path())?;
         {
-            let mut wal = Wal::open(temp.path(), |_| {
-                Err("Unexpected data in the temporary file.".into())
-            })?;
             let db = self.inner.read().map_err(|_| LOCK_ERR)?;
             for (name, table) in &db.state.tables {
                 wal.append(&[Statement::CreateTable {
@@ -47,6 +48,9 @@ impl Database {
                 }
             }
         }
+        // Release the source read lock before verifying the completed copy.
+        wal.verify_snapshot()
+            .map_err(|e| format!("Snapshot verification failed. {e}"))?;
         // The metadata check above is only a shortcut. This handles another
         // process creating the target while we were copying the source.
         temp.persist_noclobber(path).map_err(|e| {
@@ -175,6 +179,16 @@ mod tests {
         let copy = Database::open(schema).unwrap().schema().unwrap();
         assert_eq!(copy.tables[0].rows, 0);
         assert_eq!(copy.tables[0].indexes.len(), 1);
+    }
+
+    #[test]
+    fn snapshot_writer_refuses_an_unexpected_nonempty_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = NamedTempFile::new_in(dir.path()).unwrap();
+        fs::write(temp.path(), b"unexpected contents").unwrap();
+        let result = Wal::snapshot_writer(temp.reopen().unwrap(), temp.path());
+        assert!(result.is_err());
+        assert_eq!(fs::read(temp.path()).unwrap(), b"unexpected contents");
     }
 
     #[test]

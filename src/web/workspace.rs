@@ -1,4 +1,4 @@
-use oxigindb::{Database, QueryResult, Schema, Statement, Value};
+use oxigindb::{Database, QueryResult, Schema, SqlBatch, Statement, Value};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
@@ -20,7 +20,9 @@ pub const CSS: &str = concat!(
     "\n",
     include_str!("profile.css"),
     "\n",
-    include_str!("stores.css")
+    include_str!("stores.css"),
+    "\n",
+    include_str!("editor.css")
 );
 pub const JS: &str = "";
 pub enum Reply {
@@ -46,7 +48,28 @@ fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
 
+struct Grid {
+    offset: usize,
+    sort: Option<(usize, bool)>,
+    filter: String,
+    view: String,
+    inspect: Option<usize>,
+}
+impl Grid {
+    fn new() -> Self {
+        Self {
+            offset: 0,
+            sort: None,
+            filter: String::new(),
+            view: "grid".into(),
+            inspect: None,
+        }
+    }
+}
+
 struct Sheet {
+    grid: Grid,
+    edited: bool,
     name: String,
     sql: String,
     data: QueryResult,
@@ -59,7 +82,9 @@ impl Sheet {
     fn new(name: &str, sql: &str) -> Self {
         Self {
             name: name.into(),
-            sql: sql.trim().into(),
+            grid: Grid::new(),
+            edited: false,
+            sql: sql.into(),
             data: QueryResult::default(),
             plan: None,
             elapsed: Duration::ZERO,
@@ -71,41 +96,20 @@ impl Sheet {
         self.executed = false;
         self.data = QueryResult::default();
         self.plan = None;
-        let statements = oxigindb::parser::parse(&self.sql)?;
-        let writes = statements.iter().any(|s| {
-            !matches!(
-                s,
-                Statement::Select(_)
-                    | Statement::Explain(_)
-                    | Statement::ShowTables
-                    | Statement::Describe(_)
-            )
-        });
-        if writes && !admin {
+        self.edited = false;
+        self.grid = Grid::new();
+        let batch = SqlBatch::parse(&self.sql)?;
+        if !batch.is_read_only() && !admin {
             return Err("Your Viewer role can only run read-only queries.".into());
         }
-        let single = matches!(statements.as_slice(), [Statement::Select(_)]);
-        let mut sql = self.sql.clone();
-        if mode == "explain" {
-            if !single {
-                return Err("Select a single SELECT query to see its plan.".into());
-            }
-            sql = format!("EXPLAIN {sql}");
-        } else if mode == "preview" {
-            if statements.iter().any(|s| {
-                matches!(
-                    s,
-                    Statement::Begin | Statement::Commit | Statement::Rollback
-                )
-            }) {
-                return Err("Remove transaction control from the preview.".into());
-            }
-            sql = format!("BEGIN;\n{sql}\n;ROLLBACK;");
-        } else if writes && mode != "commit" {
-            return Err("This batch can modify data. Use Preview to validate with rollback, then Apply changes to commit.".into());
-        }
         let start = Instant::now();
-        let mut data = db.execute(&sql)?;
+        let mut data = match mode {
+            "explain" => batch.explain(db)?,
+            "preview" => batch.preview(db)?,
+            "commit" => batch.execute(db)?,
+            "run" if batch.is_read_only() => batch.execute(db)?,
+            _ => return Err("This batch can modify data. Use Preview to validate with rollback, then Apply changes to commit.".into()),
+        };
         self.elapsed = start.elapsed();
         self.total = data.rows.len();
         // Keep only a bounded view per tab. Export is always this same result.
@@ -120,8 +124,12 @@ impl Sheet {
             }
             bytes <= 2 * 1024 * 1024
         });
-        if single && mode != "explain" {
-            self.plan = db.execute(&format!("EXPLAIN {sql}")).ok();
+        // Avoid keeping a large allocation behind a short, truncated preview.
+        if self.total > data.rows.len() {
+            data.rows.shrink_to_fit();
+        }
+        if mode == "run" || mode == "commit" {
+            self.plan = batch.explain(db).ok();
         }
         self.data = data;
         self.executed = true;
@@ -149,10 +157,8 @@ pub struct Workspace {
     doc_filter: Option<(String, serde_json::Value)>,
     prefix: String,
     dark: bool,
-    offset: usize,
-    sort: Option<(usize, bool)>,
-    filter: String,
-    view: String,
+    epoch: u64,
+    closed: Option<(String, String)>,
     profile: Option<QueryResult>,
     editor_doc: Option<(String, String)>,
     draft_csv: Option<(String, String)>,
@@ -174,10 +180,8 @@ impl Workspace {
             doc_filter: None,
             prefix: String::new(),
             dark: false,
-            offset: 0,
-            sort: None,
-            filter: String::new(),
-            view: "grid".into(),
+            epoch: 0,
+            closed: None,
             profile: None,
             editor_doc: None,
             draft_csv: None,
@@ -215,9 +219,18 @@ impl Workspace {
             {
                 self.select_table(&first.name);
             }
-            if ["orders", "customers"]
-                .iter()
-                .all(|n| schema.tables.iter().any(|t| &t.name == n))
+            let has_columns = |name: &str, required: &[&str]| {
+                schema.tables.iter().any(|t| {
+                    t.name == name
+                        && required
+                            .iter()
+                            .all(|n| t.columns.iter().any(|c| &c.name == n))
+                })
+            };
+            if has_columns(
+                "orders",
+                &["id", "status", "amount", "order_date", "customer_id"],
+            ) && has_columns("customers", &["id", "city", "name"])
             {
                 self.select_table("orders");
                 self.tabs = vec![
@@ -237,11 +250,11 @@ impl Workspace {
             self.issue = Some(e);
         }
     }
-    fn reset(&mut self) {
-        self.offset = 0;
-        self.sort = None;
-        self.filter.clear();
-        self.view = "grid".into();
+    fn grid(&self) -> &Grid {
+        &self.tabs[self.current].grid
+    }
+    fn grid_mut(&mut self) -> &mut Grid {
+        &mut self.tabs[self.current].grid
     }
     fn new_sheet(&mut self, name: &str, sql: &str) -> Result<(), String> {
         if self.tabs.len() >= 12 {
@@ -249,12 +262,10 @@ impl Workspace {
         }
         self.tabs.push(Sheet::new(name, sql));
         self.current = self.tabs.len() - 1;
-        self.reset();
         self.page = SQL.into();
         Ok(())
     }
     fn run(&mut self, db: &Database, admin: bool, mode: &str) -> Result<(), String> {
-        self.reset();
         self.page = SQL.into();
         let t = &mut self.tabs[self.current];
         let now = Instant::now();
@@ -279,7 +290,13 @@ impl Workspace {
         result
     }
     fn action(&mut self, db: &Database, admin: bool, f: &Fields) -> Result<(), String> {
-        let action = field(f, "action");
+        let raw_action = field(f, "action");
+        let (action, arg) = raw_action.split_once(':').unwrap_or((raw_action, ""));
+        let action = match action {
+            "auto" if !field(f, "command").trim().is_empty() => "command",
+            "auto" => "filter",
+            _ => action,
+        };
         if matches!(action, "edit_doc" | "put_doc" | "delete_doc")
             && f.get("scope").is_some_and(|s| s != &self.collection)
         {
@@ -293,20 +310,11 @@ impl Workspace {
             let normalized = sql.replace("\r\n", "\n");
             if sheet.sql != normalized {
                 sheet.sql = normalized;
-                sheet.executed = false;
+                sheet.edited = true;
             }
         }
-        if let Some(next) = action
-            .strip_prefix("tab:")
-            .and_then(|n| n.parse::<usize>().ok())
-            && next < self.tabs.len()
-        {
-            self.current = next;
-            self.reset();
-            self.page = SQL.into();
-            return Ok(());
-        }
-        let num = |name| field(f, name).parse::<usize>().unwrap_or(0);
+        let param = |name| if arg.is_empty() { field(f, name) } else { arg };
+        let num = |name| param(name).parse::<usize>().unwrap_or(0);
         if matches!(
             action,
             "put_doc" | "delete_doc" | "set_key" | "delete_key" | "purge" | "import"
@@ -315,6 +323,7 @@ impl Workspace {
             return Err("This action requires an Admin session.".into());
         }
         match action {
+            "page" if PAGES.contains(&arg) => self.page = arg.into(),
             "theme" => self.dark = !self.dark,
             "draft" => self.note = Some("Draft kept in this browser session.".into()),
             "command" => {
@@ -361,19 +370,27 @@ impl Workspace {
                 let n = num("id");
                 if n < self.tabs.len() {
                     self.current = n;
-                    self.reset();
                     self.page = SQL.into();
                 }
             }
             "new" => self.new_sheet(&format!("Query {}", self.tabs.len() + 1), "")?,
+            "undo_close" => {
+                let (name, sql) = self.closed.take().ok_or("No tab to reopen.")?;
+                if let Err(e) = self.new_sheet(&name, &sql) {
+                    self.closed = Some((name, sql));
+                    return Err(e);
+                }
+                self.note = Some("Tab restored. Run the query to refresh its results.".into());
+            }
             "close" => {
+                let sheet = &self.tabs[self.current];
+                self.closed = Some((sheet.name.clone(), sheet.sql.clone()));
                 if self.tabs.len() == 1 {
                     self.tabs[0] = Sheet::new("Query 1", "");
                 } else {
                     self.tabs.remove(self.current);
                     self.current = self.current.min(self.tabs.len() - 1);
                 }
-                self.reset();
             }
             "history" => {
                 let item = self
@@ -384,7 +401,7 @@ impl Workspace {
                 self.new_sheet("From history", &item.sql)?;
             }
             "open" => {
-                let name = field(f, "name");
+                let name = param("name");
                 if !db.schema()?.tables.iter().any(|t| t.name == name) {
                     return Err("Unknown table.".into());
                 }
@@ -406,26 +423,52 @@ impl Workspace {
                 self.select_table(field(f, "name"));
                 self.profile = Some(db.profile(&self.table)?);
             }
-            "view" => self.view = field(f, "view").to_owned(),
+            "view" if matches!(param("view"), "grid" | "plan" | "chart") => {
+                self.grid_mut().view = param("view").to_owned();
+            }
             "sort" => {
                 let i = num("i");
                 if i < self.tabs[self.current].data.columns.len() {
-                    self.sort = match self.sort {
+                    let grid = self.grid_mut();
+                    grid.sort = match grid.sort {
                         Some((j, false)) if j == i => Some((i, true)),
                         Some((j, true)) if j == i => None,
                         _ => Some((i, false)),
                     };
-                    self.offset = 0;
+                    grid.offset = 0;
+                    grid.inspect = None;
                 }
             }
-            "filter" => {
-                self.offset = 0;
-                self.filter = field(f, "filter").to_owned();
+            "filter" | "clear" => {
+                let grid = self.grid_mut();
+                grid.offset = 0;
+                grid.inspect = None;
+                grid.filter = if action == "clear" {
+                    String::new()
+                } else {
+                    field(f, "filter").to_owned()
+                };
             }
-            "next" => {
-                self.offset = (self.offset + 25).min(self.order().len().saturating_sub(1) / 25 * 25)
+            "inspect" => {
+                let row = arg.parse::<usize>().map_err(|_| "Invalid row number.")?;
+                if row >= self.order().len() {
+                    return Err("Row no longer available.".into());
+                }
+                let grid = self.grid_mut();
+                grid.inspect = Some(row);
+                grid.offset = row / 25 * 25;
             }
-            "back" => self.offset = self.offset.saturating_sub(25),
+            "dismiss" => self.grid_mut().inspect = None,
+            "next" | "back" => {
+                let last = self.order().len().saturating_sub(1) / 25 * 25;
+                let grid = self.grid_mut();
+                grid.offset = if action == "next" {
+                    (grid.offset + 25).min(last)
+                } else {
+                    grid.offset.saturating_sub(25)
+                };
+                grid.inspect = None;
+            }
             "list_keys" => self.prefix = field(f, "prefix").to_owned(),
             "set_key" => {
                 let key = field(f, "key");
@@ -513,7 +556,7 @@ impl Workspace {
     }
     fn order(&self) -> Vec<usize> {
         let q = &self.tabs[self.current].data;
-        let needle = self.filter.to_lowercase();
+        let needle = self.grid().filter.to_lowercase();
         let mut list: Vec<_> = (0..q.rows.len())
             .filter(|i| {
                 needle.is_empty()
@@ -522,7 +565,7 @@ impl Workspace {
                         .any(|v| v.to_string().to_lowercase().contains(&needle))
             })
             .collect();
-        if let Some((col, desc)) = self.sort {
+        if let Some((col, desc)) = self.grid().sort {
             list.sort_by(|&a, &b| {
                 let c = q.rows[a][col].cmp(&q.rows[b][col]);
                 if desc { c.reverse() } else { c }
@@ -547,6 +590,13 @@ impl Workspace {
             if field(fields, "action") == "export" {
                 return Reply::Csv(csv(&self.tabs[self.current].data, &self.order()));
             }
+            if let Some(epoch) = fields.get("epoch")
+                && epoch.parse::<u64>() != Ok(self.epoch)
+            {
+                self.issue = Some("This editor changed in another tab. The action was skipped. Check the current SQL before retrying.".into());
+                return Reply::Redirect;
+            }
+            self.epoch = self.epoch.wrapping_add(1);
             if let Err(e) = self.action(db, admin, fields) {
                 self.issue = Some(e);
             }

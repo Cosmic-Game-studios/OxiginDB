@@ -1,4 +1,4 @@
-# OxiginDB Web · v0.1.0 · Pre-Preview
+# OxiginDB Web · v0.1.1 · Pre-Preview
 
 Open the Windows executable to run a database and its browser interface on the same computer. Leave the console open while you work. Press **Ctrl+C** in that console to stop the server.
 
@@ -20,6 +20,16 @@ Run these examples from the folder containing the executable. Pick one command p
 By default the server listens at [127.0.0.1 on port 7433](http://127.0.0.1:7433/) and uses `Daten\Web.oxdb` beside the executable. It adds demo data only when creating the default file. Use `--db PATH` for your own data. An explicit path opens an existing database or creates one in an existing directory. Relative paths resolve from your working directory. Close other OxiginDB programs using that file before you open it.
 
 The sign-in screen and sidebar display the release. You can also run `./OxiginWeb.exe --version`.
+
+## Work with your results
+
+[![Inspecting an order in OxiginDB Web](docs/Web-demo.png)](docs/Web-demo.png)
+
+- Select the arrow beside a table to see column names, data types and primary keys. Select its name to query it.
+- Press Enter in **Filter rows** to filter the retained rows. Select a column heading to change the sort order. Each query tab keeps its own sort, filter, page and result view.
+- Select a **row number** to see untruncated values, types, empty strings and SQL nulls. Use the arrows in the detail pane to move between rows, including across page boundaries.
+- Drag the lower edge of the editor to resize it. Editor controls keep the current SQL when navigating inside the workspace. A notice identifies results from an earlier version of the draft. Reopen the last closed tab with the history icon next to **Help**. Restoring SQL never executes it.
+- Web tabs in the same browser profile share a session. An outdated editor form will show a warning and skip the action. Copy your SQL before switching databases, signing out or leaving the page.
 
 ## Create and switch databases
 

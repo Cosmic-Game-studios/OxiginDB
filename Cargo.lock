@@ -2115,7 +2115,7 @@ dependencies = [
 
 [[package]]
 name = "oxigindb"
-version = "0.1.0-pre-preview"
+version = "0.1.1-pre-preview"
 dependencies = [
  "axum",
  "crc32fast",

@@ -1,5 +1,5 @@
-//! Reusable syntax trees. Binding writes typed values into a private copy
-//! before query planning, index selection or WAL serialization.
+//! Reusable syntax trees. SELECT borrows parameters while binding the filter.
+//! Mutations own their bound values for execution and WAL serialization.
 
 use crate::{Database, Expr, Operand, QueryResult, Statement, Value, parser};
 
@@ -57,6 +57,17 @@ impl Prepared {
             }
         }
 
+        if let Statement::Select(query) | Statement::Explain(query) = &self.statement {
+            let inner = db.inner.read().map_err(|_| crate::LOCK_ERR)?;
+            return crate::query::select_bound(
+                &inner.state,
+                query,
+                matches!(self.statement, Statement::Explain(_)),
+                &self.positions,
+                params,
+            );
+        }
+
         let mut statement = self.statement.clone();
         let mut ordinal = 0;
         let mut bound = 0;
@@ -92,7 +103,6 @@ fn visit_literals(stmt: &mut Statement, mut visit: impl FnMut(&mut Value)) {
             filter
         }
         Statement::Delete { filter, .. } => filter,
-        Statement::Select(q) | Statement::Explain(q) => &mut q.filter,
         _ => return,
     };
     if let Some(expr) = filter {
@@ -123,6 +133,68 @@ fn visit_expr(expr: &mut Expr, visit: &mut impl FnMut(&mut Value)) {
 mod tests {
     use super::*;
     use Value::*;
+
+    #[test]
+    fn prepared_point_uses_current_schema_and_index_on_every_execution() {
+        let db = Database::memory();
+        let get = db
+            .prepare("SELECT t.label AS name FROM t WHERE id=? LIMIT 2")
+            .unwrap();
+        let exec = |db: &Database| get.execute(db, &[Int(1)]);
+        assert!(exec(&db).is_err());
+        db.execute("CREATE TABLE t(id INT PRIMARY KEY,label TEXT); INSERT INTO t VALUES (1,'old')")
+            .unwrap();
+        let row = exec(&db).unwrap();
+        assert_eq!(row.columns, ["name"]);
+        assert_eq!(row.rows, vec![vec![Text("old".into())]]);
+        assert_eq!(row.plan, "Index Seek → Filter → Limit");
+        db.execute("DROP TABLE t; CREATE TABLE t(label INT,id REAL); INSERT INTO t VALUES (2,1.0),(3,1.0),(4,1.0)").unwrap();
+        assert_eq!(exec(&db).unwrap().plan, "Table Scan → Filter → Limit");
+        db.execute("CREATE INDEX ix ON t(id)").unwrap();
+        let many = exec(&db).unwrap();
+        assert_eq!(many.plan, row.plan);
+        assert_eq!(many.rows, vec![vec![Int(2)], vec![Int(3)]]);
+        db.execute("DROP TABLE t; CREATE TABLE t(id INT PRIMARY KEY)")
+            .unwrap();
+        assert_eq!(exec(&db).unwrap_err(), "Unknown column 't.label'.");
+        let other = Database::memory();
+        other
+            .execute("CREATE TABLE t(id TEXT PRIMARY KEY,label TEXT)")
+            .unwrap();
+        assert_eq!(
+            exec(&other).unwrap_err(),
+            "Cannot compare TEXT and INTEGER."
+        );
+    }
+
+    #[test]
+    fn borrowed_parameters_follow_literal_order_in_nested_reads_and_explain() {
+        let db = Database::memory();
+        db.execute(
+            "CREATE TABLE t(id INT PRIMARY KEY,s TEXT); INSERT INTO t VALUES(1,'ok'),(2,'no')",
+        )
+        .unwrap();
+        for prefix in ["", "EXPLAIN "] {
+            let prepared=db.prepare(&format!("{prefix}SELECT * FROM t WHERE NULL IS NULL AND (s=? OR 'no' = ?) AND ?=id AND NOT (? IS NULL) ORDER BY id")).unwrap();
+            let expected=db.execute(&format!("{prefix}SELECT * FROM t WHERE NULL IS NULL AND (s='ok' OR 'no' = NULL) AND 1=id AND NOT (false IS NULL) ORDER BY id")).unwrap();
+            assert_eq!(
+                prepared
+                    .execute(&db, &[Text("ok".into()), Null, Int(1), Bool(false)])
+                    .unwrap(),
+                expected
+            );
+        }
+        let count = db.prepare("SELECT COUNT(*) FROM t WHERE id=?").unwrap();
+        assert_eq!(
+            count.execute(&db, &[Int(2)]).unwrap().rows,
+            vec![vec![Int(1)]]
+        );
+        assert_eq!(
+            count.execute(&db, &[Null]).unwrap().rows,
+            vec![vec![Int(0)]]
+        );
+        assert!(count.execute(&db, &[Real(f64::NAN.into())]).is_err());
+    }
 
     #[test]
     fn markers_are_limited_to_value_positions_in_one_statement() {

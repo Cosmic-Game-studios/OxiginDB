@@ -1,5 +1,11 @@
 //! In-memory relations and reversible changes. Row identifiers are private to
 //! a table and stable even when a user changes the logical primary key.
+//!
+//! New writes only convert an INTEGER to REAL when the result is exact.
+//! Existing v0.1.0 logs may contain implicitly rounded integer operands.
+//! Reopening those logs reproduces the stored values, including prior rounding.
+//! This compatibility rule is limited to replay and does not change subsequent
+//! writes, even when the database was created by v0.1.0.
 use crate::model::{Column, DataType, QueryResult, Row, Statement, Value};
 use crate::query::matching_ids;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry, btree_set};
@@ -33,6 +39,7 @@ enum Posting {
     Many(BTreeSet<u64>),
 }
 
+#[derive(Clone)]
 pub enum Matches<'a> {
     Single(Option<u64>),
     Many(btree_set::Iter<'a, u64>),
@@ -105,11 +112,28 @@ impl Index {
     }
 }
 
-fn convert(column: &Column, value: &Value) -> Result<Value, String> {
+#[derive(Clone, Copy)]
+enum WriteMode {
+    Live,
+    Replay,
+}
+
+fn convert(column: &Column, value: &Value, mode: WriteMode) -> Result<Value, String> {
     match (column.ty, value) {
         (_, Value::Null) if column.nullable => Ok(Value::Null),
         (_, Value::Null) => Err(format!("Column '{}' cannot be NULL.", column.name)),
-        (DataType::Real, Value::Int(n)) => Ok(Value::Real((*n as f64).into())),
+        (DataType::Real, Value::Int(n)) => {
+            let real = *n as f64;
+            // Going back via i64 would saturate 2^63 at i64::MAX and miss
+            // that rounding error. Exactly representable large ints are fine.
+            if matches!(mode, WriteMode::Live) && real as i128 != i128::from(*n) {
+                return Err(format!(
+                    "Column '{}' cannot store this integer exactly as REAL. Use an INTEGER column to preserve all digits.",
+                    column.name
+                ));
+            }
+            Ok(Value::Real(real.into()))
+        }
         (DataType::Real, Value::Real(x)) if x.is_finite() => Ok(value.clone()),
         (DataType::Int, Value::Int(_))
         | (DataType::Text, Value::Text(_))
@@ -254,7 +278,7 @@ impl Table {
         }
     }
 
-    fn insert(&mut self, columns: &[String], rows: &[Row]) -> Result<(), String> {
+    fn insert(&mut self, columns: &[String], rows: &[Row], mode: WriteMode) -> Result<(), String> {
         let order = if columns.is_empty() {
             (0..self.columns.len()).collect()
         } else {
@@ -281,7 +305,7 @@ impl Table {
             }
             let mut row = vec![Value::Null; self.columns.len()];
             for (&i, value) in order.iter().zip(source) {
-                row[i] = convert(&self.columns[i], value)?;
+                row[i] = convert(&self.columns[i], value, mode)?;
             }
             self.check_keys(&row, None)?;
             self.write(self.next_id, Some(row));
@@ -323,14 +347,27 @@ impl State {
     /// leaving the caller's previous transaction entries intact.
     pub fn apply(&mut self, stmt: &Statement, undo: &mut Vec<Undo>) -> Result<QueryResult, String> {
         let mark = undo.len();
-        let result = self.mutate(stmt, undo);
+        let result = self.mutate(stmt, undo, WriteMode::Live);
         if result.is_err() {
             self.rewind(undo, mark);
         }
         result
     }
 
-    fn mutate(&mut self, stmt: &Statement, undo: &mut Vec<Undo>) -> Result<QueryResult, String> {
+    /// Old log entries may contain an integer that was implicitly rounded
+    /// when stored as REAL. Reproduce the committed value on recovery only.
+    /// The caller discards the entire state if any replay step fails.
+    pub(crate) fn replay(&mut self, stmt: &Statement) -> Result<(), String> {
+        self.mutate(stmt, &mut Vec::new(), WriteMode::Replay)?;
+        Ok(())
+    }
+
+    fn mutate(
+        &mut self,
+        stmt: &Statement,
+        undo: &mut Vec<Undo>,
+        mode: WriteMode,
+    ) -> Result<QueryResult, String> {
         use Statement::*;
         match stmt {
             CreateTable {
@@ -413,7 +450,7 @@ impl State {
             } => {
                 let relation = self.table_mut(table)?;
                 undo.push(Undo(Change::Truncate(table.clone(), relation.next_id)));
-                relation.insert(columns, rows)?;
+                relation.insert(columns, rows, mode)?;
                 Ok(done(format!("INSERT · {table}"), rows.len()))
             }
             Update {
@@ -426,7 +463,9 @@ impl State {
                 let replacements = indices
                     .into_iter()
                     .zip(assignments)
-                    .map(|(i, (_, v))| convert(&relation.columns[i], v).map(|value| (i, value)))
+                    .map(|(i, (_, v))| {
+                        convert(&relation.columns[i], v, mode).map(|value| (i, value))
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 let ids = matching_ids(relation, table, filter.as_ref())?;
                 let count = ids.len();
@@ -585,6 +624,46 @@ mod tests {
         assert_eq!(state.tables["t"].rows.len(), 2);
         state.rollback(undo);
         assert_eq!(state, fixture());
+    }
+
+    #[test]
+    fn integer_to_real_checks_exactness_at_both_ends_of_i64() {
+        let column = Column {
+            name: "amount".into(),
+            ty: DataType::Real,
+            primary: false,
+            nullable: false,
+        };
+        let boundary = 1_i64 << 53;
+        for n in [
+            i64::MIN,
+            -boundary - 2,
+            -boundary - 1,
+            -boundary,
+            0,
+            boundary - 1,
+            boundary,
+            boundary + 1,
+            boundary + 2,
+            i64::MAX,
+        ] {
+            let expected = Real((n as f64).into());
+            let live = convert(&column, &Int(n), WriteMode::Live);
+            if n == i64::MAX || n.unsigned_abs() == boundary as u64 + 1 {
+                assert!(live.is_err(), "{n}");
+            } else {
+                assert_eq!(live.unwrap(), expected, "{n}");
+            }
+            assert_eq!(
+                convert(&column, &Int(n), WriteMode::Replay).unwrap(),
+                expected
+            );
+        }
+        for x in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            for mode in [WriteMode::Live, WriteMode::Replay] {
+                assert!(convert(&column, &Real(x.into()), mode).is_err());
+            }
+        }
     }
 
     #[test]

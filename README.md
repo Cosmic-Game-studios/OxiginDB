@@ -1,8 +1,8 @@
 <h1 align="center"><img src="docs/oxigindb.svg" width="100%" alt="OxiginDB — A local database written in Rust"></h1>
 
 <p align="center">
-  <strong>v0.1.0 · Pre-Preview</strong> &nbsp;·&nbsp;
-  <a href="https://github.com/Cosmic-Game-studios/OxiginDB/releases/download/v0.1.0-pre-preview/OxiginDB-0.1.0-pre-preview-Windows-x64.zip"><strong>Download for Windows x64</strong></a> &nbsp;·&nbsp;
+  <strong>v0.1.1 · Pre-Preview</strong> &nbsp;·&nbsp;
+  <a href="https://github.com/Cosmic-Game-studios/OxiginDB/releases/download/v0.1.1-pre-preview/OxiginDB-0.1.1-pre-preview-Windows-x64.zip"><strong>Download for Windows x64</strong></a> &nbsp;·&nbsp;
   <a href="#build-from-source">Build from source</a> &nbsp;·&nbsp;
   <a href="docs/Architecture.md">Architecture</a> &nbsp;·&nbsp;
   <a href="LICENSE">MIT license</a>
@@ -23,9 +23,15 @@ If OxiginDB would help you, **[tell me what you would use it for](https://github
 
 [![OxiginDB Web showing a join between orders and customers with the query result underneath](docs/Web-demo.png)](WEB.md)
 
+## New in 0.1.1
+
+- **Web** — Select a row number to inspect full values. Switch between queries without losing your sort order, filters or place in the results. Reopen a closed SQL tab without running it.
+- **Studio** — Press **Ctrl+K** to find a table and **Ctrl+F** to filter results. **Preview** tests a batch and rolls it back. Studio offers to save edited scripts before you close them.
+- **Engine** — Prepared reads borrow their inputs. Queries reuse index lookups. Improved diagnostics point to the line and column of syntax errors. [Read the upgrade notes](CHANGELOG.md).
+
 ## Start here
 
-Extract the [Windows package](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.1.0-pre-preview) into a writable folder. Pick the interface you want to explore. Each works on its own.
+Extract the [Windows package](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.1.1-pre-preview) into a writable folder. Pick the interface you want to explore. Each works on its own.
 
 | Interface | Start | Try this first |
 | --- | --- | --- |
@@ -76,16 +82,19 @@ Look for **Index Seek** in the plan. Open `rooms.oxdb` with **Open** in Studio t
 
 ## Performance in the Pre-Preview
 
-OxiginDB already handles **2.58 million primary-key lookups per second** in our four-reader test on 100,000 rows. That figure is the median of three local runs with the data in memory. An indexed sensor filter took **17.4 µs** compared with **806.6 µs** for a full scan of the same OxiginDB table.
+We ran the same benchmark with 100,000 rows, alternating between 0.1.0 and 0.1.1 on one Windows machine. Across 15 trials per build, prepared primary-key lookups took about half the time and four-reader throughput rose by 31%.
 
-In a separate **in-memory comparison with SQLite 3.54.1**, OxiginDB was **3.6× faster at indexed counts**. SQLite was **3.7× faster at primary-key lookups**. Both tests used prepared statements and one reader.
-
-| Prepared query on 100,000 rows | OxiginDB | SQLite |
+| Embedded workload | 0.1.0 | 0.1.1 |
 | --- | ---: | ---: |
-| Count readings for one sensor | **0.397 µs** | 1.437 µs |
-| Fetch one reading by primary key | 0.780 µs | **0.211 µs** |
+| Prepared primary-key lookup, median | 0.8 µs | **0.4 µs** |
+| Filter without a secondary index, median | 829.0 µs | **525.2 µs** |
+| Four concurrent readers | 2.49 M queries/s | **3.26 M queries/s** |
+| Reopen and replay | **57.00 ms** | 58.64 ms |
+| Secondary index build | **7.48 ms** | 7.80 ms |
 
-These are medians of eight batch averages on one machine. They do not establish a general speed advantage over other databases. See the [complete comparison and raw data](benchmarks/sqlite/README.md) and [OxiginDB benchmark methodology](BENCHMARK.md).
+In a separate single-reader in-memory test, OxiginDB ran a prepared indexed count in **0.496 µs** versus **2.222 µs** for SQLite 3.54.1. SQLite led on prepared primary-key lookups at **0.377 µs** versus **0.522 µs** for OxiginDB. These numbers summarize eight batch averages and apply only to the tested workloads.
+
+[Version comparison and methodology](BENCHMARK.md) · [Paired trials](benchmarks/pre-preview-0.1.1.csv) · [SQLite comparison](benchmarks/sqlite/README.md)
 
 ## Why Rust?
 

@@ -30,7 +30,7 @@ flowchart TD
     G -->|Write error| H
 ```
 
-The [parser](../src/parser.rs) builds a batch of [typed statements](../src/model.rs) before the database lock is acquired. A [prepared statement](../src/prepared.rs) caches a single parsed statement. Each execution binds typed values to `?` positions in a private copy and checks names and types against the current schema.
+The [parser](../src/parser.rs) builds a batch of [typed statements](../src/model.rs) before the database lock is acquired. A [prepared statement](../src/prepared.rs) caches a single parsed statement. For `SELECT` and `EXPLAIN`, the executor borrows typed parameters and the syntax tree for the duration of a read. Writes bind values into a private copy. Each execution resolves names, types and indexes against the current schema. Studio and Web share a parsed [`SqlBatch`](../src/batch.rs) across inspection, execution and explanation.
 
 **One call to `Database::execute` is one transaction.** A batch can include reads and writes. Later statements see earlier changes in that batch. A successful commit returns the last statement’s result. Optional `BEGIN` and `COMMIT` or `ROLLBACK` must enclose the entire batch in one request. A rollback discards the changes and returns a status message.
 
@@ -64,8 +64,8 @@ EXPLAIN SELECT id FROM orders WHERE region = 'West';
 
 The [log implementation](../src/wal.rs) writes a versioned file header. Each committed write batch adds a frame containing the mutations as serialized JSON, with a **128 MiB limit per payload**. The frame uses separate CRC32 checksums for its payload and its header. The header checksum includes the frame’s file offset. The writer calls `sync_all` before releasing the changes to readers.
 
-On reopen, recovery checks each frame and replays its mutations in order. A recognizable, incomplete final frame is truncated to the last complete boundary. A checksum mismatch, invalid file version or replay error stops opening the database. If a failed append also fails to restore the previous file length and synchronize it, further writes are disabled. Reopen the database and verify the last transaction before retrying.
+On reopen, recovery checks each frame and replays its mutations in order. A recognizable, incomplete final frame is truncated to the last complete boundary. An impossible partial header, invalid payload prefix, checksum mismatch, invalid file version or replay error stops recovery. Before appending, the writer checks that the file length still matches the committed boundary. An unexpected length change disables further writes on that handle. If a failed append also fails to restore the previous file length and synchronize it, further writes are disabled. Reopen the database and verify the last transaction before retrying.
 
-The log retains earlier values after updates and deletes. There is no automatic compaction. [`Database::snapshot`](../src/snapshot.rs) writes the current tables, rows and index definitions into a separate file without overwriting an existing destination. Other readers can continue during the copy, while writers wait. The original file and its history remain intact.
+The log retains earlier values after updates and deletes. There is no automatic compaction. [`Database::snapshot`](../src/snapshot.rs) writes the current tables, rows and index definitions into a separate file without overwriting an existing destination. Other readers can continue during the copy, while writers wait. The backup writer reads the new frames back to verify their checksums and structure before publishing the snapshot. The original file and its history remain intact.
 
 This pre-preview has no replication or automatic failover. Keep independent backups. Future builds may change the file format or replay semantics. The [integration tests](../tests/database.rs) demonstrate how to verify committed rows, indexes, locking and rollback through the public API.

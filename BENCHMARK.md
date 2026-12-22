@@ -14,7 +14,30 @@ The program runs three trials. Each trial creates a database in a new temporary 
 
 For a repeatable comparison, keep the Rust toolchain, build profile, temporary storage and background load consistent. Record the source revision, `rustc -Vv` output and all three trials. Check the printed query plans before comparing timings.
 
-## Sample results
+## Comparing 0.1.1 and 0.1.0 Pre-Preview
+
+The two versions ran in five pairs on the same Windows x64 machine with an AMD Ryzen 7 9700X and Rust 1.99.1. Each pair alternated which build ran first. Each executable ran the same [harness](examples/benchmark.rs) three times per pair. All result checks passed. The values below are medians across the resulting 15 trials per build. P50 and P95 columns summarize each trial separately before taking the median. [Download all 30 trials](benchmarks/pre-preview-0.1.1.csv).
+
+| Read workload | 0.1.0 | 0.1.1 |
+| --- | ---: | ---: |
+| Prepared primary-key lookup, P50 / P95 (µs) | 0.8 / 1.1 | 0.4 / 0.6 |
+| Primary-key lookup with SQL text, P50 / P95 (µs) | 1.2 / 1.8 | 0.9 / 1.4 |
+| Sensor filter by full scan, P50 / P95 (µs) | 829.0 / 1,222.3 | 525.2 / 640.3 |
+| Sensor filter by index, P50 / P95 (µs) | 18.2 / 24.0 | 15.8 / 22.5 |
+| One reader (queries/s) | 809,170 | 1,099,794 |
+| Four readers combined (queries/s) | 2,488,187 | 3,263,825 |
+
+| Write and recovery workload | 0.1.0 | 0.1.1 |
+| --- | ---: | ---: |
+| Insert 100,000 rows in one commit (ms) | 67.58 | 67.88 |
+| Single-row insert, P50 / P95 (µs) | 58.0 / 126.8 | 48.1 / 116.6 |
+| Build secondary index (ms) | 7.48 | 7.80 |
+| Reopen and replay log (ms) | 57.00 | 58.64 |
+| File size after bulk load (bytes) | 5,451,185 | 5,451,185 |
+
+At the timer resolution of this run, prepared point reads took about half the time and four-reader throughput rose by 31%. The secondary index build and reopen times were slightly higher. Small differences can be noise. The benchmark excludes process startup and network overhead. To repeat the comparison, run the command above from each release tag, alternating which version goes first across five pairs. The [SQLite comparison](benchmarks/sqlite/README.md) uses a separate workload and timing method.
+
+## Original 0.1.0 sample results
 
 All three trials passed on Windows with OxiginDB `0.1.0-pre-preview` and Rust `1.99.1` using the release profile. The database file measured 5,451,185 bytes after table creation and the bulk insert in every trial.
 

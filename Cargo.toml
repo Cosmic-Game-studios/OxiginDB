@@ -1,6 +1,6 @@
 [package]
 name = "oxigindb"
-version = "0.1.0-pre-preview"
+version = "0.1.1-pre-preview"
 authors = ["Cosmic-Game-studios"]
 description = "Local Rust database with SQL, JSON documents, expiring keys and desktop, browser and command-line clients"
 repository = "https://github.com/Cosmic-Game-studios/OxiginDB"

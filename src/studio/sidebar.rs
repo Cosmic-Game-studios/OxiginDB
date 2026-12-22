@@ -1,5 +1,9 @@
 use super::*;
 
+pub fn search_id(name: &str) -> Id {
+    Id::new(("find", name))
+}
+
 pub fn search(
     ui: &mut Ui,
     r: Rect,
@@ -10,7 +14,7 @@ pub fn search(
     lang: Lang,
 ) -> bool {
     let mut u = child(ui, r, name);
-    let id = u.id().with("text");
+    let id = search_id(name);
     let active = u.memory(|m| m.has_focus(id));
     u.painter().rect(
         r,
@@ -20,6 +24,11 @@ pub fn search(
         StrokeKind::Inside,
     );
     icon(&u, r.left() + 17., r.center().y, Icon::Search, DIM);
+    if name == "tables" && txt.is_empty() && !active {
+        let key = rect(r.right() - 54., r.center().y - 10., 46., 20.);
+        u.painter().rect_filled(key, 4., SOFT);
+        middle(&u, key, lang.text("Ctrl K", "Strg K"), mono(11.), MUTED);
+    }
     let edit = TextEdit::singleline(txt)
         .id(id)
         .hint_text(RichText::new(hint).color(DIM))
@@ -221,11 +230,24 @@ impl Studio {
             false,
             self.lang,
         );
+        let query = self.search.trim().to_lowercase();
+        let total = self.schema.tables.len();
+        let matches: Vec<_> = self
+            .schema
+            .tables
+            .iter()
+            .filter(|t| query.is_empty() || t.name.to_lowercase().contains(&query))
+            .collect();
+        let finding = ui.memory(|m| m.has_focus(search_id("tables")));
         label(
             ui,
             19.,
             top + 116.,
-            self.lang.text("TABLES", "TABELLEN"),
+            if finding && !matches.is_empty() {
+                self.lang.text("ENTER TO OPEN", "ENTER ZUM ÖFFNEN")
+            } else {
+                self.lang.text("TABLES", "TABELLEN")
+            },
             bold(11.5),
             DIM,
         );
@@ -233,7 +255,11 @@ impl Studio {
             ui,
             w - 20.,
             top + 116.,
-            self.schema.tables.len(),
+            if query.is_empty() {
+                total.to_string()
+            } else {
+                format!("{} / {total}", matches.len())
+            },
             mono(13.),
             MUTED,
         );
@@ -242,35 +268,32 @@ impl Studio {
         let mut select = None;
         let mut template = None;
         let mut insert = None;
-        ScrollArea::vertical().id_salt("explorer").auto_shrink(false).show(&mut u,|u|{
-            let mut shown=0;
-            let query=self.search.to_lowercase();
-            for table in &self.schema.tables {
+        ScrollArea::vertical().id_salt(("explorer",&query)).auto_shrink(false).show(&mut u,|u|{
+            for (idx,table) in matches.iter().enumerate() {
                 let name=&table.name;
-                if !name.to_lowercase().contains(&query){continue;}
-                shown+=1;
                 let (_,row)=u.allocate_space(vec2(w-2.,37.));
                 let row=row.shrink2(vec2(10.,1.));
                 let y=row.center().y;
-                let selected=self.expanded.as_ref()==Some(name);
+                let expanded=self.expanded.as_ref()==Some(name);
+                let selected=if finding {idx==0} else {expanded};
                 let open=hit(u,row.with_max_x(39.),("open",name));
                 let sel=hit(u,row.with_min_x(39.),("select",name));
                 if selected||sel.hovered()||open.hovered(){
                     u.painter().rect_filled(row,6.,if selected{TINT}else{SOFT});
                 }
                 let col=if selected{ACC}else{MUTED};
-                icon(u,25.,y,if selected{Icon::Down}else{Icon::Right},col);
+                icon(u,25.,y,if expanded{Icon::Down}else{Icon::Right},col);
                 icon(u,49.,y,Icon::Table,col);
                 ellipsis(u,rect(66.,y-13.,w-136.,26.),name,bold(14.5),if selected{ACC}else{FG});
                 end(u,w-22.,y,table.rows,mono(12.5),if selected{ACC}else{DIM});
                 if open.on_hover_text(self.lang.text("Show or hide columns", "Spalten ein- oder ausblenden")).clicked(){
-                    self.expanded=if selected{None}else{Some(name.clone())};
+                    self.expanded=if expanded{None}else{Some(name.clone())};
                 }
                 if sel.on_hover_text(format!("{name}  ·  {}\n{}", self.lang.rows(table.rows), self.lang.text("Preview up to 250 rows", "Vorschau mit bis zu 250 Zeilen öffnen"))).clicked(){
                     self.expanded=Some(name.clone());
                     select=Some(name.clone());
                 }
-                if selected{
+                if expanded{
                     u.add_space(4.);
                     for column in &table.columns {
                         let (_,row)=u.allocate_space(vec2(w-2.,30.));
@@ -293,7 +316,7 @@ impl Studio {
                     u.add_space(7.);
                 }
             }
-            if shown==0{
+            if matches.is_empty(){
                 u.add_space(10.);
                 u.horizontal(|u|{u.add_space(20.);u.label(RichText::new(if query.is_empty(){self.lang.text("No tables yet", "Noch keine Tabellen")}else{self.lang.text("No matches", "Keine Treffer")}).color(MUTED));});
             }
@@ -421,6 +444,10 @@ impl Studio {
                         (self.lang.text("Ctrl+Enter  /  F5", "Strg+Enter  /  F5"), self.lang.text("Run the selection or the whole tab", "Markierung oder ganzen Tab ausführen")),
                         (self.lang.text("Ctrl+Space", "Strg+Leertaste"), self.lang.text("Show SQL suggestions at the cursor", "SQL-Vorschläge am Cursor öffnen")),
                         (self.lang.text("Ctrl+T", "Strg+T"), self.lang.text("New query", "Neue Abfrage")),
+                        (self.lang.text("Ctrl+K  /  Enter", "Strg+K  /  Enter"), self.lang.text("Find a table and open the first match", "Tabelle suchen und ersten Treffer öffnen")),
+                        (self.lang.text("Ctrl+F  /  Esc", "Strg+F  /  Esc"), self.lang.text("Filter results or clear the active search", "Ergebnis filtern oder Suche löschen")),
+                        (self.lang.text("Ctrl+E  /  F6", "Strg+E  /  F6"), self.lang.text("Focus editor or toggle full results", "Editor fokussieren oder Ergebnis vergrößern")),
+                        (self.lang.text("Ctrl+W", "Strg+W"), self.lang.text("Close the current tab", "Aktuellen Tab schließen")),
                         (self.lang.text("Ctrl+O  /  Ctrl+S", "Strg+O  /  Strg+S"), self.lang.text("Open or save a SQL file", "SQL-Datei öffnen oder speichern")),
                         (self.lang.text("Ctrl+B", "Strg+B"), self.lang.text("Show or hide the explorer", "Explorer ein- oder ausblenden")),
                         (self.lang.text("Ctrl++  /  Ctrl+−", "Strg++  /  Strg+−"), self.lang.text("Zoom in or out", "Oberfläche vergrößern oder verkleinern")),

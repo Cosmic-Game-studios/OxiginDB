@@ -10,7 +10,7 @@ mod style;
 #[cfg(test)]
 mod tests;
 use eframe::egui::*;
-use oxigindb::{Database, QueryResult, RELEASE, Schema, Statement, Value};
+use oxigindb::{Database, QueryResult, RELEASE, Schema, SqlBatch, Statement, Value};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
@@ -144,6 +144,7 @@ struct Tab {
     translated_title: Option<(&'static str, &'static str)>,
     text: String,
     dirty: bool,
+    preview: bool,
     selection: Option<String>,
     result: Option<Result<QueryResult, String>>,
     plan: Option<QueryResult>,
@@ -159,6 +160,17 @@ struct Tab {
     completion: complete::Completion,
 }
 impl Tab {
+    fn runnable(&self) -> &str {
+        // Even a whitespace-only selection must never run the whole script.
+        self.selection.as_deref().unwrap_or(&self.text).trim()
+    }
+
+    fn save_to(&mut self, path: &Path, lang: Lang) -> Result<(), String> {
+        save_text(path, "sql", &self.text, lang)?;
+        self.dirty = false;
+        Ok(())
+    }
+
     fn new(id: usize, title: &str, text: &str) -> Self {
         Self {
             id,
@@ -166,6 +178,7 @@ impl Tab {
             translated_title: None,
             text: text.trim_end().into(),
             dirty: false,
+            preview: false,
             selection: None,
             result: None,
             plan: None,
@@ -182,6 +195,7 @@ impl Tab {
         }
     }
     fn receive(&mut self, done: Finished) {
+        self.preview = done.preview;
         self.last_sql = done.sql;
         self.elapsed = done.elapsed;
         self.order = (0..done.result.as_ref().map_or(0, |r| r.rows.len())).collect();
@@ -202,6 +216,7 @@ struct Log {
     ok: bool,
 }
 struct Finished {
+    preview: bool,
     sql: String,
     elapsed: Duration,
     result: Result<QueryResult, String>,
@@ -210,19 +225,34 @@ struct Finished {
 impl Finished {
     fn run(db: &Database, sql: String) -> Self {
         let now = Instant::now();
-        let result = db.execute(&sql);
-        let elapsed = now.elapsed();
-        let plan = if result.is_ok()
-            && sql.len() <= 256 * 1024
-            && matches!(
-                oxigindb::parser::parse(&sql).as_deref(),
-                Ok([Statement::Select(_)])
-            ) {
-            db.execute(&format!("EXPLAIN {sql}")).ok()
-        } else {
-            None
+        let batch = SqlBatch::parse(&sql);
+        Self::execute(db, sql, batch, now.elapsed(), false)
+    }
+
+    fn execute(
+        db: &Database,
+        sql: String,
+        batch: Result<SqlBatch, String>,
+        parse_time: Duration,
+        preview: bool,
+    ) -> Self {
+        let now = Instant::now();
+        let result = batch.as_ref().map_err(Clone::clone).and_then(|b| {
+            if preview {
+                b.preview(db)
+            } else {
+                b.execute(db)
+            }
+        });
+        let elapsed = parse_time + now.elapsed();
+        let plan = match &batch {
+            Ok(b) if result.is_ok() && matches!(b.statements(), [Statement::Select(_)]) => {
+                b.explain(db).ok()
+            }
+            _ => None,
         };
         Self {
+            preview,
             sql,
             elapsed,
             result,
@@ -369,15 +399,34 @@ impl Studio {
         self.focus = text.is_empty();
     }
     fn select_table(&mut self, name: &str) {
+        if self.pending.is_some() {
+            self.notify(
+                self.lang
+                    .text("A query is already running.", "Eine Abfrage läuft bereits."),
+            );
+            return;
+        }
         let sql = format!("SELECT * FROM {}\nLIMIT 250;", ident(name));
         if let Some(idx) = self.tabs.iter().position(|t| t.text == sql) {
             self.active = idx;
         } else {
             self.add(name, &sql);
         }
-        self.run();
+        self.full = false;
+        self.run_sql(sql, false);
     }
     fn run(&mut self) {
+        let sql = self.tabs[self.active].runnable();
+        if sql.is_empty() {
+            self.notify(
+                self.lang
+                    .text("Type or select SQL to run.", "SQL eingeben oder auswählen."),
+            );
+            return;
+        }
+        self.run_sql(sql.to_owned(), false);
+    }
+    fn run_sql(&mut self, sql: String, preview: bool) {
         if self.pending.is_some() {
             self.notify(
                 self.lang
@@ -386,14 +435,11 @@ impl Studio {
             return;
         }
         let tab = &self.tabs[self.active];
-        let sql = tab
-            .selection
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&tab.text)
-            .trim()
-            .to_owned();
-        if let Ok(stmts) = oxigindb::parser::parse(&sql)
+        let start = Instant::now();
+        let batch = SqlBatch::parse(&sql);
+        let parse_time = start.elapsed();
+        if !preview && let Ok(parsed) = &batch
+            && let stmts=parsed.statements()
             && stmts.iter().any(|s| {
                 matches!(
                     s,
@@ -415,19 +461,22 @@ impl Studio {
         let (send, recv) = mpsc::channel();
         self.pending = Some((tab.id, recv));
         std::thread::spawn(move || {
-            let _ = send.send(Finished::run(&db, sql));
+            let _ = send.send(Finished::execute(&db, sql, batch, parse_time, preview));
         });
     }
     fn accept(&mut self, done: Finished) {
-        self.log.insert(
-            0,
-            Log {
-                sql: done.sql.clone(),
-                elapsed: done.elapsed,
-                ok: done.result.is_ok(),
-            },
-        );
-        self.log.truncate(80);
+        // A preview must not be replayable as a write from query history.
+        if !done.preview {
+            self.log.insert(
+                0,
+                Log {
+                    sql: done.sql.clone(),
+                    elapsed: done.elapsed,
+                    ok: done.result.is_ok(),
+                },
+            );
+            self.log.truncate(80);
+        }
         self.tabs[self.active].receive(done);
         if let Ok(schema) = self.db.schema() {
             self.schema = schema;
@@ -461,23 +510,60 @@ impl Studio {
     fn notify(&mut self, msg: &str) {
         self.notice = Some((msg.to_string(), Instant::now()));
     }
+    fn close_tab(&mut self, idx: usize) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(id, _)| *id == self.tabs[idx].id)
+        {
+            self.notify(
+                self.lang
+                    .text("This query is still running.", "Diese Abfrage läuft noch."),
+            );
+            return;
+        }
+        if !self.resolve_unsaved(idx) {
+            return;
+        }
+        self.tabs.remove(idx);
+        if self.tabs.is_empty() {
+            self.add_named("Query", "Abfrage", "");
+        } else if self.active > idx || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        self.full = false;
+        self.focus = true;
+    }
+    fn resolve_unsaved(&mut self, idx: usize) -> bool {
+        let tab = &self.tabs[idx];
+        if !tab.dirty {
+            return true;
+        }
+        let prompt = self.lang.text(
+            "Save the SQL in this tab? Choose No to discard the edits or Cancel to keep working. Changes already applied to the database will remain.",
+            "SQL in diesem Tab speichern? Nein verwirft die Bearbeitung, Abbrechen lässt den Tab offen. Bereits ausgeführte Änderungen bleiben erhalten.",
+        );
+        let answer = MessageDialog::new()
+            .set_title(self.lang.text("Unsaved SQL", "Ungespeichertes SQL"))
+            .set_description(format!("{}  ·  Tab {}\n\n{prompt}", tab.title, idx + 1))
+            .set_buttons(MessageButtons::YesNoCancel)
+            .set_level(MessageLevel::Warning)
+            .show();
+        match answer {
+            MessageDialogResult::Yes => self.save_tab(idx),
+            MessageDialogResult::No => true,
+            _ => false,
+        }
+    }
+    fn resolve_all(&mut self) -> bool {
+        (0..self.tabs.len()).all(|i| self.resolve_unsaved(i))
+    }
     fn switch(&mut self, create: bool) {
         if self.pending.is_some() {
             self.notify(self.lang.text(
                 "Wait for the query to finish.",
                 "Bitte das Ende der Abfrage abwarten.",
             ));
-            return;
-        }
-        if self.tabs.iter().any(|t| t.dirty)
-            && !confirm(
-                self.lang.text("Switch databases?", "Datenbank wechseln?"),
-                self.lang.text(
-                    "Discard unsaved SQL in all tabs?",
-                    "Ungespeicherte SQL-Texte in allen Tabs verwerfen?",
-                ),
-            )
-        {
             return;
         }
         let dlg = FileDialog::new().add_filter("OxiginDB", &["oxdb"]);
@@ -488,6 +574,7 @@ impl Studio {
             dlg.pick_file()
         };
         if let Some(path) = choice
+            && self.resolve_all()
             && let Err(error) = self.switch_to(path, create)
         {
             show_err(&error);
@@ -548,23 +635,96 @@ impl Studio {
         }
     }
     fn save_sql(&mut self) {
-        let tab = &mut self.tabs[self.active];
+        self.save_tab(self.active);
+    }
+    fn save_tab(&mut self, idx: usize) -> bool {
+        let tab = &mut self.tabs[idx];
         if let Some(p) = FileDialog::new()
             .add_filter("SQL", &["sql"])
             .set_file_name(format!("{}.sql", tab.title))
             .save_file()
         {
-            match save_text(&p, "sql", &tab.text, self.lang) {
+            match tab.save_to(&p, self.lang) {
                 Ok(()) => {
-                    tab.dirty = false;
                     self.notify(self.lang.text("SQL file saved", "SQL-Datei gespeichert"));
+                    return true;
                 }
                 Err(e) => show_err(&e),
             }
         }
+        false
     }
     fn shortcuts(&mut self, ctx: &Context) {
         let ctrl = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
+        if ctrl(Key::W) {
+            self.close_tab(self.active);
+            return;
+        }
+        if ctrl(Key::K) {
+            self.sidebar = true;
+            self.focus = false;
+            ctx.memory_mut(|m| m.request_focus(sidebar::search_id("tables")));
+        }
+        if ctrl(Key::E) {
+            self.full = false;
+            self.focus = true;
+        }
+        if ctrl(Key::F) {
+            let t = &mut self.tabs[self.active];
+            if t.result
+                .as_ref()
+                .is_some_and(|r| r.as_ref().is_ok_and(|q| !q.columns.is_empty()))
+            {
+                if t.view != View::Chart {
+                    t.view = View::Table;
+                }
+                t.searching = true;
+                self.focus = false;
+                ctx.memory_mut(|m| m.request_focus(sidebar::search_id("filterbox")));
+            } else {
+                self.notify(self.lang.text(
+                    "Run a query with rows first.",
+                    "Zuerst eine Abfrage mit Zeilen ausführen.",
+                ));
+            }
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F6)) {
+            self.full = !self.full;
+        }
+        // Escape releases egui focus at the beginning of the pass.
+        let search_active = |name| {
+            ctx.memory(|m| {
+                let id = sidebar::search_id(name);
+                m.has_focus(id) || (m.focused().is_none() && m.had_focus_last_frame(id))
+            })
+        };
+        let tables = search_active("tables");
+        let results = search_active("filterbox");
+        if tables && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            let query = self.search.trim().to_lowercase();
+            if let Some(name) = self
+                .schema
+                .tables
+                .iter()
+                .find(|t| t.name.to_lowercase().contains(&query))
+                .map(|t| t.name.clone())
+            {
+                self.expanded = Some(name.clone());
+                self.select_table(&name);
+                self.focus = true;
+            }
+            return;
+        }
+        if (tables || results) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            if tables {
+                self.search.clear();
+            }
+            if results {
+                self.tabs[self.active].clear_filter();
+            }
+            self.full = false;
+            self.focus = true;
+        }
         if ctrl(Key::Enter) || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
             self.run();
         }
@@ -609,13 +769,11 @@ impl Studio {
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.pending.is_some() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.notify(self.lang.text("Wait for the query to finish.", "Bitte das Ende der Abfrage abwarten."));
-            } else if self.tabs.iter().any(|t| t.dirty)
-                && !confirm(
-                    self.lang.text("Quit Studio?", "Studio beenden?"),
-                    self.lang.text("Discard unsaved SQL? Changes already applied to the database will remain.", "Ungespeicherte SQL-Texte verwerfen? Bereits ausgeführte Änderungen bleiben erhalten."),
-                )
-            {
+                self.notify(self.lang.text(
+                    "Wait for the query to finish.",
+                    "Bitte das Ende der Abfrage abwarten.",
+                ));
+            } else if !self.resolve_all() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             }
         }

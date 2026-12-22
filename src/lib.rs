@@ -16,6 +16,8 @@
 //! ```
 
 pub mod analytics;
+mod batch;
+pub use batch::SqlBatch;
 pub mod engine;
 pub mod model;
 pub mod multimodel;
@@ -91,7 +93,7 @@ impl Database {
         let wal = Wal::open_with(path, mode, |batch| {
             for stmt in batch {
                 // A failed replay drops the whole local state, so no undo survives this call.
-                state.apply(&stmt, &mut Vec::new())?;
+                state.replay(&stmt)?;
             }
             Ok(())
         })?;

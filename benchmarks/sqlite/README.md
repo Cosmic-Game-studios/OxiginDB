@@ -2,7 +2,7 @@
 
 This experiment asks two specific questions. How long does it take to fetch one sensor reading by primary key? How long does it take to count all readings from one sensor? Both databases run inside the same Rust process, with a single reader, warm data and no concurrent writers.
 
-[Results by round](results.csv) · [Rust source](src/main.rs) · [OxiginDB benchmarks](../../BENCHMARK.md)
+[0.1.1 results](results-0.1.1.csv) · [0.1.0 results](results.csv) · [Rust source](src/main.rs) · [OxiginDB benchmarks](../../BENCHMARK.md)
 
 ## Reproduce the comparison
 
@@ -14,7 +14,28 @@ cargo run --release --locked --manifest-path benchmarks/sqlite/Cargo.toml
 
 This separate Cargo project uses OxiginDB as a local library without the desktop or web features. Only this test project depends on SQLite. The program creates temporary databases and removes them on normal exit. Output lines starting with `#` describe the environment, query plans and medians. The remaining lines form the CSV.
 
-## Results
+## 0.1.1 Pre-Preview results
+
+The new run used the same release profile, Rust 1.99.1, SQLite 3.54.1 via `rusqlite 0.43.0` and an AMD Ryzen 7 9700X on Windows x64. These are medians of eight batch averages. Times vary with machine load. For a direct comparison between OxiginDB releases, see the [alternating runs](../../BENCHMARK.md) instead of comparing SQLite runs from different days.
+
+| Storage | Query | SQL mode | OxiginDB (µs) | SQLite (µs) |
+| --- | --- | --- | ---: | ---: |
+| Memory | Point lookup | prepared | 0.522 | 0.377 |
+| Memory | Point lookup | literal | 1.206 | 1.552 |
+| Memory | Indexed count | prepared | 0.496 | 2.222 |
+| Memory | Indexed count | literal | 1.169 | 3.691 |
+| File | Point lookup | prepared | 0.412 | 117.311 |
+| File | Point lookup | literal | 0.799 | 112.389 |
+| File | Indexed count | prepared | 0.461 | 127.316 |
+| File | Indexed count | literal | 1.196 | 127.276 |
+| File, exclusive | Point lookup | prepared | 0.457 | 0.232 |
+| File, exclusive | Point lookup | literal | 0.887 | 1.135 |
+| File, exclusive | Indexed count | prepared | 0.475 | 1.592 |
+| File, exclusive | Indexed count | literal | 1.020 | 2.864 |
+
+On this run OxiginDB handled prepared counts in memory in about 22% of SQLite’s time. SQLite completed prepared primary-key lookups in memory in about 72% of OxiginDB's time. The large gap in the default file configuration shrank dramatically with exclusive locking and a larger cache. Treat that gap as specific to this Windows test environment.
+
+## 0.1.0 Pre-Preview results
 
 The sample used [OxiginDB v0.1.0 Pre-Preview](https://github.com/Cosmic-Game-studios/OxiginDB/tree/b6088d38f270d95b9905675d4ee7a8786ab734da), SQLite 3.54.1 bundled with `rusqlite 0.43.0`, Rust 1.99.1 and the release profile on Windows x64, AMD Ryzen 7 9700X. The table shows the **median of eight batch averages**, in microseconds per query. Lower is faster. These values describe one machine and are not latency percentiles for individual requests.
 

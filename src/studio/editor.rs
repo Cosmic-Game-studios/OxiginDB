@@ -61,7 +61,15 @@ impl Studio {
                             ("close", tab.id),
                             if tab.dirty { Icon::Dot } else { Icon::Close },
                             "",
-                            self.lang.text("Close tab", "Tab schließen"),
+                            if tab.dirty {
+                                self.lang.text(
+                                    "Unsaved SQL · Close tab",
+                                    "Ungespeichertes SQL · Tab schließen",
+                                )
+                            } else {
+                                self.lang
+                                    .text("Close tab  ·  Ctrl+W", "Tab schließen  ·  Strg+W")
+                            },
                         ) {
                             close = Some(idx);
                         }
@@ -84,28 +92,7 @@ impl Studio {
                 });
             });
         if let Some(idx) = close {
-            let tab = &self.tabs[idx];
-            if self.pending.as_ref().is_some_and(|(id, _)| *id == tab.id) {
-                self.notify(
-                    self.lang
-                        .text("This query is still running.", "Diese Abfrage läuft noch."),
-                );
-            } else if !tab.dirty
-                || confirm(
-                    self.lang.text("Close tab?", "Tab schließen?"),
-                    self.lang.text(
-                        "Discard unsaved SQL?",
-                        "Ungespeicherten SQL-Text verwerfen?",
-                    ),
-                )
-            {
-                self.tabs.remove(idx);
-                if self.tabs.is_empty() {
-                    self.add_named("Query", "Abfrage", "");
-                } else if self.active > idx || self.active >= self.tabs.len() {
-                    self.active = self.active.saturating_sub(1);
-                }
-            }
+            self.close_tab(idx);
         }
         if add {
             self.add_named("Query", "Abfrage", "");
@@ -217,6 +204,10 @@ impl Studio {
             "numbers",
         );
         for (i, y) in row_centers {
+            if i + 1 == line_pos.0 {
+                g.painter()
+                    .rect_filled(rect(code.left() + 9., y - 8., 3., 16.), 2., ACC);
+            }
             end(
                 &g,
                 code.left() + 36.,
@@ -224,7 +215,7 @@ impl Studio {
                 i + 1,
                 mono(14.),
                 if i + 1 == line_pos.0 {
-                    MUTED
+                    ACC
                 } else {
                     c(0x69798a)
                 },
@@ -235,7 +226,8 @@ impl Studio {
         let run = rect(x, y - 17., 166., 34.);
         let resp = hit(ui, run, "run");
         let busy = self.pending.is_some();
-        let col = if busy {
+        let empty = tab.runnable().is_empty();
+        let col = if busy || empty {
             MUTED
         } else if resp.is_pointer_button_down_on() {
             c(0x35bb9d)
@@ -245,7 +237,7 @@ impl Studio {
             ACC
         };
         ui.painter().rect_filled(run, 6., col);
-        let selected = tab.selection.as_ref().is_some_and(|s| !s.trim().is_empty());
+        let selected = tab.selection.is_some();
         icon(
             ui,
             x + 17.,
@@ -275,21 +267,41 @@ impl Studio {
                 "SQL ausführen  ·  Strg+Enter oder F5",
             ))
             .clicked();
-        let plan = tool(
+        let preview = tool(
             ui,
             rect(x + 178., y - 16., 108., 32.),
+            "preview",
+            Icon::Check,
+            self.lang.text("Preview", "Vorschau"),
+            self.lang.text(
+                "Test SQL and roll back all changes",
+                "SQL testen und alle Änderungen verwerfen",
+            ),
+        );
+        let plan = tool(
+            ui,
+            rect(
+                x + 288.,
+                y - 16.,
+                if r.width() > 740. { 104. } else { 36. },
+                32.,
+            ),
             "explain",
             Icon::Plan,
-            self.lang.text("Explain", "Erklären"),
+            if r.width() > 740. {
+                self.lang.text("Explain", "Erklären")
+            } else {
+                ""
+            },
             self.lang.text(
                 "Run EXPLAIN on one SELECT query",
                 "EXPLAIN für eine SELECT-Abfrage ausführen",
             ),
         );
-        if r.width() > 740.
+        if r.width() > 870.
             && tool(
                 ui,
-                rect(x + 290., y - 16., 120., 32.),
+                rect(x + 393., y - 16., 120., 32.),
                 "suggest",
                 Icon::Code,
                 self.lang.text("Suggest", "Vorschläge"),
@@ -303,7 +315,43 @@ impl Studio {
             tab.completion.open = true;
             ui.ctx().request_repaint();
         }
-        if tab.result.is_some() && tab.text.trim() != tab.last_sql.trim() && r.width() > 605. {
+        let copy_x = if r.width() > 870. {
+            x + 515.
+        } else if r.width() > 740. {
+            x + 394.
+        } else {
+            x + 330.
+        };
+        let wide = r.width() > 930.;
+        let copy = tool(
+            ui,
+            rect(copy_x, y - 16., if wide { 112. } else { 34. }, 32.),
+            "copy-sql",
+            Icon::Copy,
+            if wide {
+                self.lang.text("Copy SQL", "SQL kopieren")
+            } else {
+                ""
+            },
+            self.lang.text(
+                "Copy selection or entire SQL tab",
+                "Auswahl oder ganzen SQL-Tab kopieren",
+            ),
+        );
+        let info_left = copy_x + if wide { 123. } else { 42. };
+        if let Some(selection) = &tab.selection {
+            let n = selection.chars().count();
+            let text = format!("{n} {}", self.lang.text("selected", "markiert"));
+            let w = (r.right() - 143. - info_left).clamp(0., 148.);
+            let area = rect(r.right() - 143. - w, y - 12., w, 24.);
+            if w > 50. {
+                ui.painter().rect_filled(area, 6., TINT);
+                ellipsis(ui, area.shrink2(vec2(10., 0.)), &text, bold(12.5), ACC);
+            }
+        } else if tab.result.is_some()
+            && tab.text.trim() != tab.last_sql.trim()
+            && r.right() - info_left > 275.
+        {
             end(
                 ui,
                 r.right() - 148.,
@@ -333,22 +381,34 @@ impl Studio {
             mono(12.5),
             DIM,
         );
+        if preview && !busy && !empty {
+            let sql = tab.runnable().to_owned();
+            self.run_sql(sql, true);
+            return;
+        }
+        if copy {
+            ui.ctx()
+                .copy_text(tab.selection.as_ref().unwrap_or(&tab.text).clone());
+            self.notify(self.lang.text("SQL copied", "SQL kopiert"));
+        }
         if go && !busy {
             self.run();
         }
         if plan && !busy {
             let t = &self.tabs[self.active];
-            let sql = t
-                .selection
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&t.text);
-            if matches!(
-                oxigindb::parser::parse(sql).as_deref(),
-                Ok([Statement::Select(_)])
-            ) {
-                let sql = format!("EXPLAIN {sql}");
-                let done = Finished::run(&self.db, sql);
+            let sql = t.runnable();
+            let now = Instant::now();
+            if let Ok(batch) = SqlBatch::parse(sql)
+                && matches!(batch.statements(), [Statement::Select(_)])
+            {
+                let result = batch.explain(&self.db);
+                let done = Finished {
+                    preview: false,
+                    sql: format!("EXPLAIN {sql}"),
+                    elapsed: now.elapsed(),
+                    result,
+                    plan: None,
+                };
                 self.accept(done);
             } else {
                 self.notify(self.lang.text(

@@ -30,6 +30,18 @@ fn io_error(error: io::Error) -> String {
     format!("Could not access the transaction log ({error})")
 }
 
+// On systems with advisory locks another program can still truncate or
+// extend the file. A stale cursor could overwrite data or create a hole.
+fn check_size(file: &File, expected: u64) -> Result<(), String> {
+    let actual = file.metadata().map_err(io_error)?.len();
+    if actual != expected {
+        return Err(format!(
+            "Transaction log size changed unexpectedly (expected {expected} bytes, found {actual}). Reopen the database."
+        ));
+    }
+    Ok(())
+}
+
 fn header_checksum(offset: u64, header: &[u8]) -> [u8; 4] {
     let mut hash = crc32fast::Hasher::new();
     hash.update(&offset.to_le_bytes());
@@ -93,7 +105,7 @@ impl Wal {
     ) -> Result<Self, String> {
         // The OS arbitrates creation. Keep that same handle for locking,
         // initialization, recovery and all later appends.
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(mode == OpenMode::OpenOrCreate)
@@ -112,6 +124,21 @@ impl Wal {
                 }
                 _ => format!("Could not open '{}' ({e})", path.display()),
             })?;
+        Self::from_file(file, path, mode, replay)
+    }
+
+    pub(crate) fn snapshot_writer(file: File, path: &Path) -> Result<Self, String> {
+        Self::from_file(file, path, OpenMode::CreateNew, |_| {
+            Err("Unexpected data in the temporary file.".into())
+        })
+    }
+
+    fn from_file(
+        mut file: File,
+        path: &Path,
+        mode: OpenMode,
+        replay: impl FnMut(Vec<Statement>) -> Result<(), String>,
+    ) -> Result<Self, String> {
         file.try_lock().map_err(|e| {
             format!(
                 "'{}' is already open or cannot be locked ({e})",
@@ -148,6 +175,7 @@ impl Wal {
             MAGIC.len() as u64
         } else {
             let end = recover(&file, size, replay)?;
+            check_size(&file, size)?;
             if end < size {
                 file.set_len(end)
                     .and_then(|_| file.sync_all())
@@ -161,6 +189,17 @@ impl Wal {
             bytes,
             poisoned: false,
         })
+    }
+
+    /// Recheck the new log on the locked handle before publishing a backup.
+    /// A snapshot must be complete, so never repair a short final frame here.
+    pub(crate) fn verify_snapshot(mut self) -> Result<(), String> {
+        check_size(&self.file, self.bytes)?;
+        self.file.rewind().map_err(io_error)?;
+        if recover(&self.file, self.bytes, |_| Ok(()))? != self.bytes {
+            return Err("Snapshot contains an incomplete transaction.".into());
+        }
+        check_size(&self.file, self.bytes)
     }
 
     pub fn bytes(&self) -> u64 {
@@ -194,6 +233,7 @@ impl Wal {
         frame[12..HEADER].copy_from_slice(&check);
 
         self.poisoned = true;
+        check_size(&self.file, self.bytes)?;
         if let Err(write) = self
             .file
             .write_all(&frame)
@@ -246,15 +286,25 @@ fn recover(
         {
             return Err(format!("Corrupt transaction header at byte {offset}."));
         }
+        let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+        // A short final header is recoverable only when every complete
+        // field is plausible. The length is present after eight bytes.
+        if n >= 8 && !(1..=MAX_PAYLOAD).contains(&len) {
+            return Err(format!("Invalid transaction length at byte {offset}."));
+        }
         if n < HEADER {
             break;
         }
-        let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-        if !(1..=MAX_PAYLOAD).contains(&len) {
-            return Err(format!("Invalid transaction length at byte {offset}."));
-        }
         let total = (HEADER + len) as u64;
         if total > remaining {
+            // Every v1 batch begins with an array of tagged mutation objects.
+            // Keep the original file if even that prefix is inconsistent.
+            let mut prefix = [0; 3];
+            let count = (remaining as usize - HEADER).min(prefix.len());
+            reader.read_exact(&mut prefix[..count]).map_err(io_error)?;
+            if prefix[..count] != b"[{\""[..count] {
+                return Err(format!("Corrupt partial transaction at byte {offset}."));
+            }
             break;
         }
         payload.resize(len, 0);
@@ -327,7 +377,7 @@ mod tests {
         wal.append(&[insert(2.0), insert(3.0)]).unwrap();
         drop(wal);
         let source = fs::read(&path).unwrap();
-        for n in [1, 4, 8, 12, 15, 16, 23, source.len() - end - 1] {
+        for n in [1, 4, 8, 12, 15, 16, 17, 18, 19, 23, source.len() - end - 1] {
             fs::write(&path, &source[..end + n]).unwrap();
             let mut rows = Vec::new();
             let mut wal = Wal::open(&path, |batch| {
@@ -341,6 +391,66 @@ mod tests {
             wal.append(&[insert(2.0), insert(3.0)]).unwrap();
             drop(wal);
             assert_eq!(fs::read(&path).unwrap(), source);
+        }
+    }
+
+    #[test]
+    fn impossible_partial_frames_preserve_the_entire_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let mut wal = open(&path);
+        wal.append(&[insert(1.0)]).unwrap();
+        let end = wal.bytes() as usize;
+        wal.append(&[insert(2.0)]).unwrap();
+        drop(wal);
+        let source = fs::read(&path).unwrap();
+        for length in [0, (MAX_PAYLOAD + 1) as u32] {
+            let mut damaged = source[..end + 8].to_vec();
+            damaged[end + 4..].copy_from_slice(&length.to_le_bytes());
+            fs::write(&path, &damaged).unwrap();
+            assert!(Wal::open(&path, |_| Ok(())).is_err());
+            assert_eq!(fs::read(&path).unwrap(), damaged);
+        }
+        let mut damaged = source[..end + HEADER + 3].to_vec();
+        damaged[end + HEADER] = b'!';
+        fs::write(&path, &damaged).unwrap();
+        assert!(Wal::open(&path, |_| Ok(())).is_err());
+        assert_eq!(fs::read(&path).unwrap(), damaged);
+    }
+
+    #[test]
+    fn stale_append_offset_never_overwrites_or_fills_a_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["shortened", "extended"] {
+            let path = dir.path().join(name);
+            let mut wal = open(&path);
+            wal.append(&[insert(1.0)]).unwrap();
+            let size = if name == "shortened" {
+                wal.bytes() - 2
+            } else {
+                wal.bytes() + 10
+            };
+            wal.file.set_len(size).unwrap();
+            assert!(wal.append(&[insert(2.0)]).is_err());
+            assert!(wal.poisoned);
+            assert_eq!(wal.file.metadata().unwrap().len(), size);
+        }
+    }
+
+    #[test]
+    fn snapshot_verification_rejects_changed_length_and_damaged_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["shortened", "corrupt"] {
+            let path = dir.path().join(name);
+            let mut wal = open(&path);
+            wal.append(&[insert(1.0)]).unwrap();
+            if name == "shortened" {
+                wal.file.set_len(wal.bytes() - 1).unwrap();
+            } else {
+                wal.file.seek(SeekFrom::End(-1)).unwrap();
+                wal.file.write_all(b"!").unwrap();
+            }
+            assert!(wal.verify_snapshot().is_err());
         }
     }
 

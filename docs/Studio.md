@@ -23,8 +23,8 @@ For a second example, open **Revenue by city**. The query adds up paid and shipp
 
 ## Inspect and export results
 
-- **Explorer** — Click a table for a preview of up to 250 rows. Expand the arrow to inspect columns. Click a column name to copy its quoted SQL identifier.
-- **Results** — Click a header to cycle through ascending, descending and original order. Click a cell to copy its value. The filter searches only the returned rows.
+- **Explorer** — Press **Ctrl+K**, type part of a table name and press **Enter** to open the first match. A table preview shows up to 250 rows. Expand the arrow to inspect columns. Click a column name to copy its quoted SQL identifier.
+- **Results** — Click a header to cycle through ascending, descending and original order. Click a cell to copy its value. **Ctrl+F** filters the returned rows and shows the matching count. **Esc** clears the active search and returns to the editor.
 - **Chart** — Studio plots up to ten rows in the current sort and filter order. Drag the divider upward to make room.
 - **CSV** — Export the filtered result in its current order, including rows beyond the chart. Both `NULL` and empty strings produce empty fields.
 - **Explain** — Select a single `SELECT` statement to inspect its plan. **History** keeps up to 80 recent runs. Click one to reopen its SQL in a new tab.
@@ -32,8 +32,10 @@ For a second example, open **Revenue by city**. The query adds up paid and shipp
 ## Create your own database
 
 1. Select **New database** and choose a new file name such as `shop.oxdb`. Studio creates an empty database. The **First table** example waits for you to run it.
-2. Edit the example or replace it with your own SQL. Run the entire tab or highlight just the statements you want. Each run is one transaction. If a statement fails, OxiginDB rolls back the run. Studio shows the last result.
-3. Use **Backup** to save a compact database copy under a new name. **Ctrl+S** saves the SQL text. Switching databases clears tabs and history.
+2. Edit the example or replace it with your own SQL. Highlight a statement to see the selected character count. **Copy SQL** copies the selection or the whole tab.
+3. Choose **Preview** to test your SQL and automatically roll back every change. Leave out explicit transaction commands. Preview reports success or errors and stays out of History.
+4. Choose **Run query** to apply the whole tab or **Run selected** to apply just the selection. Each run is one transaction. If a statement fails, OxiginDB rolls back the run. Studio shows the last result.
+5. Use **Backup** to save a compact database copy under a new name. **Ctrl+S** saves the SQL text. Switching databases clears tabs and history. Studio offers to save each edited script before switching databases, closing a tab or quitting. Cancel to keep working.
 
 > **Pre-Preview** · Use test data and keep independent backups. Future versions may change the file format. Only one process can open a database file at a time. If the status bar says **Temporary**, save a backup before closing Studio.
 
@@ -43,6 +45,12 @@ For a second example, open **Revenue by city**. The query adds up paid and shipp
 |---|---|
 | Run selection or tab | **Ctrl+Enter** or **F5** |
 | New query | **Ctrl+T** |
+| Close current tab | **Ctrl+W** |
+| Find a table and open the first match | **Ctrl+K**, then **Enter** |
+| Filter results | **Ctrl+F** |
+| Clear active search and return to SQL | **Esc** |
+| Focus the SQL editor | **Ctrl+E** |
+| Expand or restore results | **F6** |
 | Show SQL suggestions | **Ctrl+Space** |
 | Navigate, accept or dismiss suggestions | **↑** or **↓**, **Enter** or **Tab**, **Esc** |
 | Open or save a SQL script | **Ctrl+O** or **Ctrl+S** |

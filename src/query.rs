@@ -1,6 +1,6 @@
 //! Bind names once, then evaluate against borrowed rows. A join does not copy
 //! either side, and ordered queries only materialize the projected result.
-use crate::engine::{State, Table};
+use crate::engine::{Matches, State, Table};
 use crate::model::*;
 use std::{borrow::Cow, cmp::Ordering, collections::HashMap};
 
@@ -23,6 +23,19 @@ impl Layout<'_> {
         let (table, field) = name
             .split_once('.')
             .map_or((None, name), |(t, f)| (Some(t), f));
+        // Table creation enforces unique field names. A single source cannot
+        // have a second matching column, so stop at the first one.
+        if self.right.is_none() && table.is_none_or(|t| t == self.left.0) {
+            return self
+                .left
+                .1
+                .columns
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.name == field)
+                .map(|(i, c)| (i, c.ty))
+                .ok_or_else(|| format!("Unknown column '{name}'."));
+        }
         let mut matches = self
             .columns()
             .filter(|(_, (t, c))| table.is_none_or(|q| q == *t) && c.name == field);
@@ -133,23 +146,56 @@ enum Term<'q> {
     Val(&'q Value),
 }
 
+// SELECT parameters can be borrowed for the lifetime of the read guard.
+// Each literal consumes one ordinal, including ordinary SQL NULL literals.
+#[derive(Default)]
+struct Bindings<'q> {
+    positions: &'q [usize],
+    params: &'q [Value],
+    ordinal: usize,
+}
+
+impl<'q> Bindings<'q> {
+    fn literal(&mut self, original: &'q Value) -> Db<&'q Value> {
+        let current = self.ordinal;
+        self.ordinal += 1;
+        if self.positions.first() != Some(&current) {
+            return Ok(original);
+        }
+        let (param, rest) = self
+            .params
+            .split_first()
+            .ok_or("Internal error while binding parameters.")?;
+        self.params = rest;
+        self.positions = &self.positions[1..];
+        Ok(param)
+    }
+}
+
 impl<'q> Term<'q> {
-    fn bind(layout: &Layout, operand: &'q Operand) -> Db<(Self, Option<DataType>)> {
+    fn bind(
+        layout: &Layout,
+        operand: &'q Operand,
+        binds: &mut Bindings<'q>,
+    ) -> Db<(Self, Option<DataType>)> {
         Ok(match operand {
             Operand::Column(c) => {
                 let (i, ty) = layout.resolve(c)?;
                 (Self::Col(i), Some(ty))
             }
-            Operand::Literal(v) => (
-                Self::Val(v),
-                match v {
-                    Value::Null => None,
-                    Value::Int(_) => Some(DataType::Int),
-                    Value::Real(_) => Some(DataType::Real),
-                    Value::Text(_) => Some(DataType::Text),
-                    Value::Bool(_) => Some(DataType::Bool),
-                },
-            ),
+            Operand::Literal(v) => {
+                let v = binds.literal(v)?;
+                (
+                    Self::Val(v),
+                    match v {
+                        Value::Null => None,
+                        Value::Int(_) => Some(DataType::Int),
+                        Value::Real(_) => Some(DataType::Real),
+                        Value::Text(_) => Some(DataType::Text),
+                        Value::Bool(_) => Some(DataType::Bool),
+                    },
+                )
+            }
         })
     }
 
@@ -173,12 +219,12 @@ enum Predicate<'q> {
 }
 
 impl<'q> Predicate<'q> {
-    fn bind(layout: &Layout, e: &'q Expr) -> Db<Self> {
-        let sub = |expr| Self::bind(layout, expr).map(Box::new);
+    fn bind(layout: &Layout, e: &'q Expr, binds: &mut Bindings<'q>) -> Db<Self> {
+        let mut sub = |expr| Self::bind(layout, expr, binds).map(Box::new);
         Ok(match e {
             Expr::Compare(a, op, b) => {
-                let (a, t) = Term::bind(layout, a)?;
-                let (b, u) = Term::bind(layout, b)?;
+                let (a, t) = Term::bind(layout, a, binds)?;
+                let (b, u) = Term::bind(layout, b, binds)?;
                 if let (Some(t), Some(u)) = (t, u) {
                     compatible(t, u)?;
                 }
@@ -189,7 +235,7 @@ impl<'q> Predicate<'q> {
                 }
                 Self::Compare(a, *op, b)
             }
-            Expr::IsNull(a, neg) => Self::IsNull(Term::bind(layout, a)?.0, *neg),
+            Expr::IsNull(a, neg) => Self::IsNull(Term::bind(layout, a, binds)?.0, *neg),
             Expr::And(a, b) => Self::And(sub(a)?, sub(b)?),
             Expr::Or(a, b) => Self::Or(sub(a)?, sub(b)?),
             Expr::Not(a) => Self::Not(sub(a)?),
@@ -234,32 +280,40 @@ impl<'q> Predicate<'q> {
         }
     }
 
-    fn seek(&self, table: &Table) -> Option<Seek<'q>> {
+    fn equality(&self) -> Option<(usize, &'q Value)> {
         use Term::*;
-        let (col, v) = match self {
-            Self::And(a, b) => {
-                return a
-                    .seek(table)
-                    .into_iter()
-                    .chain(b.seek(table))
-                    .min_by_key(|s| s.hits);
-            }
+        match self {
             Self::Compare(Col(c), Op::Eq, Val(v)) | Self::Compare(Val(v), Op::Eq, Col(c)) => {
-                (*c, *v)
+                Some((*c, *v))
             }
-            Self::IsNull(Col(c), false) => (*c, &Value::Null),
-            _ => return None,
-        };
+            Self::IsNull(Col(c), false) => Some((*c, &Value::Null)),
+            _ => None,
+        }
+    }
+
+    fn seek(&self, table: &'q Table) -> Option<Seek<'q>> {
+        if let Self::And(a, b) = self {
+            return a
+                .seek(table)
+                .into_iter()
+                .chain(b.seek(table))
+                .min_by_key(|s| s.ids.len());
+        }
+        let (col, v) = self.equality()?;
         let key = key_for(v, table.columns.get(col)?.ty);
-        let hits = table.lookup(col, &key)?.len();
-        Some(Seek { col, key, hits })
+        let ids = table.lookup(col, &key)?;
+        Some(Seek {
+            col,
+            ids,
+            null_key: *key == Value::Null,
+        })
     }
 }
 
 struct Seek<'q> {
     col: usize,
-    key: Cow<'q, Value>,
-    hits: usize,
+    ids: Matches<'q>,
+    null_key: bool,
 }
 
 struct Scan<'a> {
@@ -270,9 +324,14 @@ struct Scan<'a> {
 }
 
 impl<'a> Scan<'a> {
-    fn bind(layout: &Layout<'a>, filter: Option<&'a Expr>) -> Db<Self> {
+    fn bind(layout: &Layout<'a>, filter: Option<&'a Expr>, mut binds: Bindings<'a>) -> Db<Self> {
         let table = layout.left.1;
-        let predicate = filter.map(|e| Predicate::bind(layout, e)).transpose()?;
+        let predicate = filter
+            .map(|e| Predicate::bind(layout, e, &mut binds))
+            .transpose()?;
+        if !binds.positions.is_empty() || !binds.params.is_empty() {
+            return Err("Internal error while binding parameters.".into());
+        }
         let seek = predicate.as_ref().and_then(|p| p.seek(table));
         Ok(Self {
             table,
@@ -284,10 +343,9 @@ impl<'a> Scan<'a> {
 
     fn rows(&self) -> Box<dyn Iterator<Item = (u64, &'a Row)> + '_> {
         let table = self.table;
-        if let Some(s) = &self.seek
-            && let Some(ids) = table.lookup(s.col, &s.key)
-        {
-            return Box::new(ids.map(|i| (i, &table.rows[&i])));
+        if let Some(s) = &self.seek {
+            // Only the iterator cursor is copied, never the posting list.
+            return Box::new(s.ids.clone().map(|i| (i, &table.rows[&i])));
         }
         if let Some(desc) = self.primary_desc {
             let rows = table.primary_ids().map(|id| (id, &table.rows[&id]));
@@ -306,14 +364,40 @@ impl<'a> Scan<'a> {
             .is_none_or(|p| p.evaluate(row) == Some(true))
     }
 
+    // Dispatch once before the scan. Normalizing the search key up front
+    // preserves mixed INTEGER/REAL comparison semantics without per-row casts.
+    fn visit_table(&self, mut emit: impl FnMut(Record<'a>) -> bool) {
+        let mut rows = self.table.rows.values();
+        let Some(predicate) = &self.predicate else {
+            rows.all(|row| emit(Record(row, &[])));
+            return;
+        };
+        let Some((col, value)) = predicate.equality() else {
+            rows.all(|row| {
+                let record = Record(row, &[]);
+                predicate.evaluate(record) != Some(true) || emit(record)
+            });
+            return;
+        };
+        if *value == Value::Null && !matches!(predicate, Predicate::IsNull(..)) {
+            return;
+        }
+        let key = key_for(value, self.table.columns[col].ty);
+        match key.as_ref() {
+            Value::Int(n) => rows
+                .all(|row| !matches!(row[col], Value::Int(x) if x == *n) || emit(Record(row, &[]))),
+            key => rows.all(|row| row[col] != *key || emit(Record(row, &[]))),
+        };
+    }
+
     // A single index predicate already has the exact cardinality. A second
     // condition (e.g. AND) would require reading and checking the candidates.
     fn exact_count(&self) -> Option<usize> {
         match (&self.predicate, &self.seek) {
             (None, _) => Some(self.table.rows.len()),
-            (Some(Predicate::IsNull(_, false)), Some(s)) => Some(s.hits),
+            (Some(Predicate::IsNull(_, false)), Some(s)) => Some(s.ids.len()),
             (Some(Predicate::Compare(_, Op::Eq, _)), Some(s)) => {
-                Some(if *s.key == Value::Null { 0 } else { s.hits })
+                Some(if s.null_key { 0 } else { s.ids.len() })
             }
             _ => None,
         }
@@ -328,7 +412,13 @@ pub fn matching_ids(table: &Table, name: &str, filter: Option<&Expr>) -> Db<Vec<
             right: None,
         },
         filter,
+        Bindings::default(),
     )?;
+    if let Some(seek) = &scan.seek
+        && let Some(n) = scan.exact_count()
+    {
+        return Ok(seek.ids.clone().take(n).collect());
+    }
     Ok(scan
         .rows()
         .filter_map(|(i, r)| scan.accepts(Record(r, &[])).then_some(i))
@@ -368,6 +458,10 @@ impl<'a> BoundJoin<'a> {
 impl<'a> Scan<'a> {
     /// The consumer can stop early for unordered queries with a LIMIT.
     fn visit(&self, join: Option<&BoundJoin<'a>>, mut emit: impl FnMut(Record<'a>) -> bool) {
+        if join.is_none() && self.seek.is_none() && self.primary_desc.is_none() {
+            self.visit_table(emit);
+            return;
+        }
         let mut push = |r| !self.accepts(r) || emit(r);
         let Some(j) = join else {
             for (_, row) in self.rows() {
@@ -779,7 +873,9 @@ fn describe(
                 "Index Seek",
                 format_args!(
                     "{}.{} · {index} · Matches: {}",
-                    q.from.table, scan.table.columns[seek.col].name, seek.hits
+                    q.from.table,
+                    scan.table.columns[seek.col].name,
+                    seek.ids.len()
                 ),
             );
         } else if let Some(desc) = scan.primary_desc {
@@ -840,6 +936,48 @@ fn describe(
 }
 
 pub fn select(state: &State, query: &Select, explain: bool) -> Db<QueryResult> {
+    select_bound(state, query, explain, &[], &[])
+}
+
+// A single candidate and plain projection need neither an intermediate field
+// vector nor a boxed scan. Resolve names even on a miss, or when LIMIT/OFFSET
+// hides the row, so an invalid column always produces the normal binding error.
+fn point_result(layout: &Layout, query: &Select, scan: &Scan, id: Option<u64>) -> Db<QueryResult> {
+    let hit = id
+        .filter(|_| query.limit != Some(0) && query.offset == 0)
+        .map(|i| &scan.table.rows[&i])
+        .filter(|r| scan.accepts(Record(r, &[])));
+    let mut columns = Vec::with_capacity(query.fields.len());
+    let mut row = Vec::with_capacity(if hit.is_some() { query.fields.len() } else { 0 });
+    for field in &query.fields {
+        let (i, _) = layout.resolve(&field.column)?;
+        columns.push(field.alias.as_ref().unwrap_or(&field.column).clone());
+        if let Some(r) = hit {
+            row.push(r[i].clone());
+        }
+    }
+    let plan = if query.limit.is_some() {
+        "Index Seek → Filter → Limit"
+    } else if query.offset != 0 {
+        "Index Seek → Filter → Offset"
+    } else {
+        "Index Seek → Filter"
+    };
+    Ok(QueryResult {
+        columns,
+        rows: if hit.is_some() { vec![row] } else { Vec::new() },
+        plan: plan.to_owned(),
+        affected: 0,
+    })
+}
+
+pub(crate) fn select_bound(
+    state: &State,
+    query: &Select,
+    explain: bool,
+    positions: &[usize],
+    params: &[Value],
+) -> Db<QueryResult> {
     let source = |s: &Source| {
         state
             .tables
@@ -860,7 +998,30 @@ pub fn select(state: &State, query: &Select, explain: bool) -> Db<QueryResult> {
         None
     };
     let layout = Layout { left, right };
-    let mut scan = Scan::bind(&layout, query.filter.as_ref())?;
+    let mut scan = Scan::bind(
+        &layout,
+        query.filter.as_ref(),
+        Bindings {
+            positions,
+            params,
+            ordinal: 0,
+        },
+    )?;
+    if !explain
+        && let Some(Seek {
+            ids: Matches::Single(id),
+            ..
+        }) = &scan.seek
+        && query.join.is_none()
+        && query.group_by.is_empty()
+        && query.order_by.is_empty()
+        && query
+            .fields
+            .iter()
+            .all(|f| f.agg.is_none() && !f.column.ends_with('*'))
+    {
+        return point_result(&layout, query, &scan, *id);
+    }
     let join = query
         .join
         .as_ref()
@@ -909,6 +1070,20 @@ pub fn select(state: &State, query: &Select, explain: bool) -> Db<QueryResult> {
             result.rows = out.aggregate(&scan, join.as_ref(), query)?;
         } else if !out.order.is_empty() {
             result.rows = out.sorted(&scan, join.as_ref(), query);
+        } else if join.is_none()
+            && let Some(seek) = &scan.seek
+            && let Some(n) = scan.exact_count()
+        {
+            // The posting list is the complete filter result. Apply pagination
+            // to IDs before fetching rows and allocate the output exactly once.
+            result.rows = seek
+                .ids
+                .clone()
+                .take(n)
+                .skip(query.offset)
+                .take(limit)
+                .map(|id| out.project(Record(&scan.table.rows[&id], &[])))
+                .collect();
         } else {
             let mut skip = query.offset;
             scan.visit(join.as_ref(), |r| {
@@ -939,6 +1114,99 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn scan_and_exact_postings_match_general_evaluation() {
+        let db = Database::memory();
+        db.execute(
+            "CREATE TABLE t(id INT PRIMARY KEY, n INT, x REAL, s TEXT, b BOOL);
+            INSERT INTO t VALUES (1,1,1,'A',true),(2,1,1,'A',true),(3,1,1,'A',false),
+            (4,NULL,NULL,NULL,NULL),(5,NULL,NULL,NULL,NULL),
+            (6,9007199254740993,9007199254740992,'B',false)",
+        )
+        .unwrap();
+        for indexed in [false, true] {
+            if indexed {
+                db.execute(
+                    "CREATE INDEX n1 ON t(n); CREATE INDEX x1 ON t(x);
+                            CREATE INDEX s1 ON t(s); CREATE INDEX b1 ON t(b)",
+                )
+                .unwrap();
+            }
+            for predicate in [
+                "n=1",
+                "1.0=n",
+                "n=1.5",
+                "n=9007199254740992.0",
+                "x=1",
+                "9007199254740993=x",
+                "s='A'",
+                "false=b",
+                "b IS NULL",
+                "s=NULL",
+            ] {
+                for suffix in ["", " LIMIT 1 OFFSET 1", " OFFSET 12", " ORDER BY id DESC"] {
+                    let sql = format!("SELECT id, n, s FROM t WHERE {predicate}");
+                    let actual = db.execute(&format!("{sql}{suffix}")).unwrap();
+                    let general = db.execute(&format!("{sql} AND 1=1{suffix}")).unwrap();
+                    assert_eq!(actual, general, "{predicate}{suffix}, indexed={indexed}");
+                }
+            }
+        }
+        assert_eq!(
+            db.execute("DELETE FROM t WHERE b=NULL").unwrap().affected,
+            0
+        );
+        assert_eq!(
+            db.execute("UPDATE t SET b=true WHERE b IS NULL")
+                .unwrap()
+                .affected,
+            2
+        );
+        assert_eq!(db.execute("DELETE FROM t WHERE n=1.0").unwrap().affected, 3);
+    }
+
+    #[test]
+    fn single_match_checks_residuals_misses_and_matches_explain() {
+        let db = sample();
+        db.execute("CREATE INDEX n_a ON a(n)").unwrap();
+        for (predicate, suffix, expected) in [
+            ("1.0=x.id", "", Some(1)),
+            ("x.id=7", "", None),
+            ("x.id=1 AND x.s LIKE 'Z%'", "", None),
+            ("x.n IS NULL", "", Some(4)),
+            ("x.n=NULL", "", None),
+            ("x.id=2", " LIMIT 0", None),
+            ("x.id=2", " LIMIT 1", Some(2)),
+            ("x.id=2", " LIMIT 1 OFFSET 1", None),
+            ("x.id=2", " OFFSET 3", None),
+        ] {
+            let sql = format!("SELECT x.id AS a, x.id FROM a x WHERE {predicate}{suffix}");
+            let result = db.execute(&sql).unwrap();
+            assert_eq!(result.columns, ["a", "x.id"]);
+            assert_eq!(
+                result.plan,
+                db.execute(&format!("EXPLAIN {sql}")).unwrap().plan
+            );
+            assert_eq!(
+                result.rows,
+                expected
+                    .into_iter()
+                    .map(|n| vec![Int(n), Int(n)])
+                    .collect::<Vec<_>>(),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "SELECT bad FROM a WHERE id=88",
+            "SELECT a.id FROM a x WHERE x.id=1 LIMIT 0",
+        ] {
+            assert_eq!(
+                db.execute(sql).unwrap_err(),
+                db.execute(&format!("EXPLAIN {sql}")).unwrap_err()
+            );
+        }
     }
 
     #[test]

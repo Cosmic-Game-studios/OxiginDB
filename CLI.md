@@ -1,4 +1,4 @@
-# OxiginDB console · v0.1.0 · Pre-Preview
+# OxiginDB console · v0.1.1 · Pre-Preview
 
 Open PowerShell in the folder containing `oxigindb.exe`. Use `--version` or `-V` to check the release. The interactive console and local server also display the release at startup.
 

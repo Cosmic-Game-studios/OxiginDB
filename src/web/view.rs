@@ -101,6 +101,9 @@ fn icon(id: &str) -> String {
         "sun" => {
             "M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0 M12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.5 1.5m13 13L20 20M4 20l1.5-1.5m13-13L20 4"
         }
+        "help" => {
+            "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M9 9a3 3 0 1 1 5 2c-1 1-2 1-2 3M12 17v.2"
+        }
         "plus" => "M5 12h14 M12 5v14",
         "close" => "M6 6l12 12M6 18 18 6",
         "plan" => "M3 3h7v7H3z M14 14h7v7h-7z M6 10v7h8",
@@ -190,13 +193,30 @@ pub fn render(ws: &Workspace, db: &Database, admin: bool, csrf: &str) -> String 
         brand(),
         database_switcher(ws, admin, &token)
     );
+    let editing = ws.page == SQL;
+    if editing {
+        // Make Enter in the row filter submit that filter instead of the first navigation button.
+        out.push_str(r#"<button hidden style="display:none" type="submit" form="sql" name="action" value="auto"></button>"#);
+    }
     for (p, name) in PAGES.iter().zip(NAMES) {
-        let _ = write!(
-            out,
-            r#"<a class="{}" href="/?page={p}">{}{name}</a>"#,
-            if ws.page == *p { "current" } else { "" },
-            icon(p)
-        );
+        let current = if ws.page == *p {
+            r#" class="current" aria-current="page""#
+        } else {
+            ""
+        };
+        if editing {
+            let _ = write!(
+                out,
+                r#"<button form="sql" name="action" value="page:{p}"{current}>{}{name}</button>"#,
+                icon(p)
+            );
+        } else {
+            let _ = write!(
+                out,
+                r#"<a href="/?page={p}"{current}>{}{name}</a>"#,
+                icon(p)
+            );
+        }
     }
     let _ = write!(
         out,
@@ -205,17 +225,66 @@ pub fn render(ws: &Workspace, db: &Database, admin: bool, csrf: &str) -> String 
     );
     let mut options = String::new();
     for t in visible(&schema) {
+        let name = h(&t.name);
         let _ = write!(
             out,
-            r#"{}{}<button class="object"><span class="ic-wrap">{}</span><span>{}</span><small>{}</small></button></form>"#,
-            form(&token, "open"),
-            hidden("name", &t.name),
-            icon("grid"),
-            h(&t.name),
-            t.rows
+            r#"<div class="object-row"><details><summary aria-label="Show columns of {name}" title="Show columns">{}</summary><div class="tree-cols">"#,
+            icon("next")
         );
-        let _ = write!(options, r#"<option value="{}"></option>"#, h(&t.name));
+        for c in &t.columns {
+            let _ = write!(
+                out,
+                r#"<div title="{}"><span>{}</span><small>{}</small></div>"#,
+                h(&c.name),
+                h(&c.name),
+                if c.primary {
+                    format!("PK · {}", c.ty)
+                } else {
+                    c.ty.to_string()
+                }
+            );
+        }
+        let _ = write!(out, r#"</div></details><div class="table-link">"#);
+        if editing {
+            let _ = write!(
+                out,
+                r#"<button form="sql" name="action" value="open:{name}" class="object" title="Query {name}"><span>{}</span><span>{name}</span><small>{}</small></button>"#,
+                icon("grid"),
+                t.rows
+            );
+        } else {
+            let _ = write!(
+                out,
+                r#"{}{}<button class="object" title="Query {name}"><span>{}</span><span>{name}</span><small>{}</small></button></form>"#,
+                form(&token, "open"),
+                hidden("name", &t.name),
+                icon("grid"),
+                t.rows
+            );
+        }
+        out.push_str("</div></div>");
+        let _ = write!(options, r#"<option value="{name}"></option>"#);
     }
+    if visible(&schema).next().is_none() {
+        out.push_str(r#"<p class="empty-tables">No tables yet</p>"#);
+    }
+    let theme = if ws.dark { "sun" } else { "moon" };
+    let (cmd_form, cmd_end) = if editing {
+        (
+            r#"<div class="cmd-line"><input form="sql""#.to_string(),
+            r#"<button class="btn primary" form="sql" name="action" value="command">Go</button></div>"#,
+        )
+    } else {
+        (
+            format!(r#"{}<input required"#, form(&token, "command")),
+            r#"<button class="btn primary">Go</button></form>"#,
+        )
+    };
+    let toggle = if editing {
+        sql_button("theme", "icon-btn", theme, "Switch theme", "")
+    } else {
+        button(&token, "theme", &[], "icon-btn", theme, "Switch theme", "")
+    };
     for p in PAGES {
         let _ = write!(options, r#"<option value="{p}"></option>"#);
     }
@@ -230,7 +299,7 @@ pub fn render(ws: &Workspace, db: &Database, admin: bool, csrf: &str) -> String 
     let role = if admin { "Admin" } else { "Viewer" };
     let _ = write!(
         out,
-        r#"</nav><footer><div class="avatar">{}</div><div><b>Local {role}</b><small>{}</small></div>{}</footer></aside><div class="shell"><header><label class="mobile icon-btn" for="nav">{}</label><span class="crumb">{} {}</span><h1>{title}</h1><div class="fill"></div>{create}<button accesskey="k" popovertarget="palette" class="command" title="Command menu (Alt+K)">{}<span>Quick command</span><kbd>Alt K</kbd></button>{}</header><div popover id="palette"><div class="pal-title">{} Quick command<button class="icon-btn" popovertarget="palette">{}</button></div>{}<input autofocus name="command" list="commands" placeholder="Table, page or SELECT query…" required autocomplete="off"><datalist id="commands">{options}</datalist><button class="btn primary">Go</button></form><p>Open a table by name, type <code>new</code> for a query tab or run a read-only SQL statement.</p></div><main>"#,
+        r#"</nav><footer><div class="avatar">{}</div><div><b>Local {role}</b><small>{}</small></div>{}</footer></aside><div class="shell"><header><label class="mobile icon-btn" title="Workspace menu" for="nav">{}</label><span class="crumb">{} {}</span><h1>{title}</h1><div class="fill"></div>{create}<button accesskey="k" popovertarget="palette" class="command" title="Command menu (Alt+K)">{}<span>Quick command</span><kbd>Alt K</kbd></button>{}</header><div popover id="palette"><div class="pal-title">{} Quick command<button class="icon-btn" popovertarget="palette">{}</button></div>{cmd_form} autofocus name="command" list="commands" placeholder="Table, page or SELECT query…" autocomplete="off"><datalist id="commands">{options}</datalist>{cmd_end}<p>Open a table by name, type <code>new</code> for a query tab or run a read-only SQL statement.</p></div><main>"#,
         if admin { "A" } else { "V" },
         if admin { "Read & write" } else { "Read only" },
         button(&token, "logout", &[], "icon-btn", "logout", "Sign out", ""),
@@ -238,18 +307,9 @@ pub fn render(ws: &Workspace, db: &Database, admin: bool, csrf: &str) -> String 
         h(&ws.db_name),
         icon("next"),
         icon("search"),
-        button(
-            &token,
-            "theme",
-            &[],
-            "icon-btn",
-            if ws.dark { "sun" } else { "moon" },
-            "Switch theme",
-            ""
-        ),
+        toggle,
         icon("spark"),
-        icon("close"),
-        form(&token, "command")
+        icon("close")
     );
     if let Some(e) = &ws.issue {
         let _ = write!(out, r#"<div role="alert" class="error">{}</div>"#, h(e));
@@ -273,7 +333,7 @@ pub fn render(ws: &Workspace, db: &Database, admin: bool, csrf: &str) -> String 
     let _ = write!(
         out,
         r#"</main><div class="footnote"><i></i> Local engine<span>·</span>{} tables<span>·</span>{:.1} KiB <div class="fill"></div>OxiginDB {}</div></div></body></html>"#,
-        schema.tables.len(),
+        visible(&schema).count(),
         schema.bytes as f64 / 1024.,
         RELEASE
     );
@@ -323,10 +383,27 @@ fn syntax(sql: &str) -> String {
     }
     result
 }
+// Editor controls share the SQL form, including controls rendered outside its DOM subtree.
+// This preserves a changed draft on navigation and never runs the SQL implicitly.
+fn sql_button(action: &str, class: &str, ic: &str, title: &str, label: &str) -> String {
+    let graphic = if ic.is_empty() {
+        String::new()
+    } else {
+        icon(ic)
+    };
+    format!(
+        r#"<button form="sql" name="action" value="{}" class="{class}" aria-label="{}" title="{}">{graphic}{}</button>"#,
+        h(action),
+        h(title),
+        h(title),
+        h(label)
+    )
+}
 fn editor(ws: &Workspace, admin: bool, token: &str) -> String {
     let sheet = &ws.tabs[ws.current];
     let mut s = format!(
-        r#"<form id="sql" class="codebox" action="/" method="post">{token}<div class="tabs">"#
+        r#"<form id="sql" class="codebox" action="/" method="post">{token}{}<div class="tabs">"#,
+        hidden("epoch", &ws.epoch.to_string())
     );
     for (i, t) in ws.tabs.iter().enumerate() {
         let _ = write!(
@@ -337,15 +414,27 @@ fn editor(ws: &Workspace, admin: bool, token: &str) -> String {
             h(&t.name)
         );
     }
-    let lines = sheet.sql.lines().count().clamp(10, 1000);
+    let undo = if ws.closed.is_some() {
+        sql_button(
+            "undo_close",
+            "icon-btn",
+            "history",
+            "Reopen last closed tab",
+            "",
+        )
+    } else {
+        String::new()
+    };
+    let lines = sheet.sql.lines().count().clamp(1, 1000);
     let numbers = (1..=lines)
         .map(|n| n.to_string())
         .collect::<Vec<_>>()
         .join("\n");
     let _ = write!(
         s,
-        r#"<button name="action" value="new" class="icon-btn" accesskey="n" title="New query · Alt+N">{}</button><div class="fill"></div><button name="action" value="close" class="icon-btn" title="Close current tab">{}</button></div><div class="editor"><div class="codearea"><pre class="nums" aria-hidden="true">{numbers}</pre><div class="source"><pre aria-hidden="true">{}</pre><textarea name="sql" wrap="off" aria-label="SQL query" spellcheck="false" placeholder="Write a SQL query…" autocapitalize="off">{}</textarea></div></div></div><div class="actions"><button name="action" value="run" accesskey="r" class="btn play">{} Run query <kbd>Alt R</kbd></button><button name="action" value="explain" class="btn text">{} Explain</button><button name="action" value="draft" class="btn text" title="Keep this tab in the current session">{} Save draft</button><div class="fill"></div>"#,
+        r#"<button name="action" value="new" class="icon-btn" accesskey="n" title="New query · Alt+N">{}</button><div class="fill"></div>{undo}<button type="button" class="icon-btn" popovertarget="editor-help" aria-label="Editor help" title="Editor help">{}</button><button name="action" value="close" class="icon-btn" title="Close current tab">{}</button></div><div class="editor"><div class="codearea"><pre class="nums" aria-hidden="true">{numbers}</pre><div class="source"><pre aria-hidden="true">{}</pre><textarea name="sql" wrap="off" aria-label="SQL query" spellcheck="false" placeholder="Write a SQL query…" autocapitalize="off">{}</textarea></div></div></div><div class="actions"><button name="action" value="run" accesskey="r" class="btn play">{} Run query <kbd>Alt R</kbd></button><button name="action" value="explain" class="btn text">{} Explain</button><button name="action" value="draft" class="btn text" title="Keep this tab in the current session">{} Save draft</button><div class="fill"></div>"#,
         icon("plus"),
+        icon("help"),
         icon("close"),
         syntax(&sheet.sql),
         h(&sheet.sql),
@@ -356,11 +445,11 @@ fn editor(ws: &Workspace, admin: bool, token: &str) -> String {
     if admin {
         let _ = write!(
             s,
-            r#"<button type="button" class="btn text" popovertarget="writes">{}<span>Write controls</span></button><div id="writes" popover><h2>Apply a SQL batch</h2><p>Preview validates the whole batch and rolls it back. Apply commits all changes if every statement succeeds.</p><div class="row"><button name="action" value="preview" class="btn">Preview</button><button class="btn primary" name="action" value="commit">Apply changes</button></div></div>"#,
+            r#"<button type="button" class="btn text" title="Preview or apply changes" aria-label="Write controls" popovertarget="writes">{}<span>Write controls</span></button><div id="writes" popover><h2>Apply a SQL batch</h2><p>Preview validates the whole batch and rolls it back. Apply commits all changes if every statement succeeds.</p><div class="row"><button name="action" value="preview" class="btn">Preview</button><button class="btn primary" name="action" value="commit">Apply changes</button></div></div>"#,
             icon("shield")
         );
     }
-    s.push_str("</div></form>");
+    s.push_str(r#"</div></form><div id="editor-help" popover><div class="pal-title">Working with SQL<button class="icon-btn" popovertarget="editor-help" aria-label="Close">×</button></div><p>Run a read-only query with <kbd>Alt R</kbd>. Open a query tab with <kbd>Alt N</kbd> or the command menu with <kbd>Alt K</kbd>. Browser access keys vary by platform.</p><p>Expand a table to see its columns. Select a row number in Results to read full values. Press Enter in Filter rows to search.</p><p>Editor tabs remember filters and sorting. Reopen the last closed tab with the history icon. Save important queries separately before signing out or changing databases.</p></div>"#);
     if !sheet.executed {
         if admin && sheet.name == "First table" {
             s.push_str(r#"<div class="panel blank"><h2>Create your first table</h2><p>Review the sample SQL above. Choose <strong>Write controls → Apply changes</strong> to run it, or import your own data.</p><a class="btn import-link" href="/?page=import">Import CSV</a></div>"#);
@@ -369,7 +458,11 @@ fn editor(ws: &Workspace, admin: bool, token: &str) -> String {
         }
         return s;
     }
+    if sheet.edited {
+        s.push_str(r#"<div class="draft-info" role="status">Draft changed. Results below are from the previous run.</div>"#);
+    }
     let q = &sheet.data;
+    let state = ws.grid();
     let order = ws.order();
     let _ = write!(s, r#"<section class="panel results"><div class="tools">"#);
     for (v, ic, title) in [
@@ -377,11 +470,9 @@ fn editor(ws: &Workspace, admin: bool, token: &str) -> String {
         ("chart", "analytics", "Chart"),
         ("plan", "plan", "Query plan"),
     ] {
-        s.push_str(&button(
-            token,
-            "view",
-            &[("view", v)],
-            if ws.view == v {
+        s.push_str(&sql_button(
+            &format!("view:{v}"),
+            if state.view == v {
                 "switch active"
             } else {
                 "switch"
@@ -391,15 +482,27 @@ fn editor(ws: &Workspace, admin: bool, token: &str) -> String {
             title,
         ));
     }
+    let clear = if state.filter.is_empty() {
+        String::new()
+    } else {
+        sql_button("clear", "icon-btn", "close", "Clear filter", "")
+    };
+    let count = if state.filter.is_empty() {
+        format!(
+            "{} {}",
+            order.len(),
+            if order.len() == 1 { "row" } else { "rows" }
+        )
+    } else {
+        format!("{} of {} rows", order.len(), q.rows.len())
+    };
     let _ = write!(
         s,
-        r#"<div class="fill"></div><div class="elapsed">{} {}<b>·</b> {} rows</div>{}<div class="filter">{}<input aria-label="Filter results" type="search" name="filter" value="{}" placeholder="Filter rows"></div></form>{}</div>"#,
+        r#"<div class="fill"></div><div class="elapsed">{} {}<b>·</b> {count}</div><div class="filter"><input form="sql" aria-label="Filter results" type="search" name="filter" value="{}" placeholder="Filter rows" autocomplete="off">{}{clear}</div>{}</div>"#,
         icon("clock"),
         duration(sheet.elapsed),
-        order.len(),
-        form(token, "filter"),
-        icon("search"),
-        h(&ws.filter),
+        h(&state.filter),
+        sql_button("filter", "icon-btn filter-go", "search", "Apply filter", ""),
         button(
             token,
             "export",
@@ -418,7 +521,7 @@ fn editor(ws: &Workspace, admin: bool, token: &str) -> String {
             sheet.total
         );
     }
-    match ws.view.as_str() {
+    match state.view.as_str() {
         "chart" => s.push_str(&chart(q, &order)),
         "plan" => {
             if let Some(plan) = &sheet.plan {
@@ -435,20 +538,80 @@ fn editor(ws: &Workspace, admin: bool, token: &str) -> String {
                 q.affected
             );
         }
-        _ => s.push_str(&grid(ws, q, token, &order)),
+        _ => s.push_str(&grid(ws, q, &order)),
     }
     s.push_str("</section>");
     s
 }
 
-fn grid(ws: &Workspace, q: &QueryResult, t: &str, order: &[usize]) -> String {
-    let mut out = String::from(r#"<div class="scroll"><table class="data"><thead><tr><th>#</th>"#);
+fn inspector(q: &QueryResult, order: &[usize], index: usize) -> String {
+    let Some(&row) = order.get(index) else {
+        return String::new();
+    };
+    let mut out = format!(
+        r#"<section class="inspector" aria-label="Row details"><div class="inspect-top"><strong>Row {} of {}</strong><div class="fill"></div>"#,
+        index + 1,
+        order.len()
+    );
+    if index > 0 {
+        out.push_str(&sql_button(
+            &format!("inspect:{}", index - 1),
+            "icon-btn",
+            "back",
+            "Previous row",
+            "",
+        ));
+    }
+    if index + 1 < order.len() {
+        out.push_str(&sql_button(
+            &format!("inspect:{}", index + 1),
+            "icon-btn",
+            "next",
+            "Next row",
+            "",
+        ));
+    }
+    out.push_str(&sql_button(
+        "dismiss",
+        "icon-btn",
+        "close",
+        "Close row details",
+        "",
+    ));
+    out.push_str("</div><dl>");
+    for (name, value) in q.columns.iter().zip(&q.rows[row]) {
+        let ty = match value {
+            Value::Null => "NULL",
+            Value::Bool(_) => "BOOLEAN",
+            Value::Int(_) => "INTEGER",
+            Value::Real(_) => "REAL",
+            Value::Text(_) => "TEXT",
+        };
+        let text = match value {
+            Value::Text(s) if s.is_empty() => r#"<em>Empty string</em>"#.to_string(),
+            Value::Null => "<em>NULL</em>".to_string(),
+            _ => h(&value.to_string()),
+        };
+        let _ = write!(
+            out,
+            r#"<dt><span>{}</span><small>{ty}</small></dt><dd>{text}</dd>"#,
+            h(name)
+        );
+    }
+    out.push_str("</dl></section>");
+    out
+}
+fn grid(ws: &Workspace, q: &QueryResult, order: &[usize]) -> String {
+    let grid = ws.grid();
+    let mut out = String::from(
+        r#"<div class="split-view"><div class="scroll"><table class="data"><thead><tr><th>#</th>"#,
+    );
     for (i, c) in q.columns.iter().enumerate() {
         let is_num = q
             .rows
             .first()
             .is_some_and(|r| matches!(r[i], Value::Int(_) | Value::Real(_)));
-        let arrow = match ws.sort {
+        let arrow = match grid.sort {
             Some((j, dir)) if i == j => {
                 if dir {
                     " ↓"
@@ -461,10 +624,8 @@ fn grid(ws: &Workspace, q: &QueryResult, t: &str, order: &[usize]) -> String {
         let _ = write!(
             out,
             "<th>{}</th>",
-            button(
-                t,
-                "sort",
-                &[("i", &i.to_string())],
+            sql_button(
+                &format!("sort:{i}"),
                 "col",
                 if is_num { "hash" } else { "string" },
                 &format!("Sort {c}"),
@@ -473,8 +634,23 @@ fn grid(ws: &Workspace, q: &QueryResult, t: &str, order: &[usize]) -> String {
         );
     }
     out.push_str("</tr></thead><tbody>");
-    for (n, i) in order.iter().enumerate().skip(ws.offset).take(25) {
-        let _ = write!(out, "<tr><td>{}</td>", n + 1);
+    for (n, i) in order.iter().enumerate().skip(grid.offset).take(25) {
+        let selected = if grid.inspect == Some(n) {
+            "selected-row"
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            r#"<tr class="{selected}"><td>{}</td>"#,
+            sql_button(
+                &format!("inspect:{n}"),
+                "row-id",
+                "",
+                &format!("Inspect row {}", n + 1),
+                &(n + 1).to_string()
+            )
+        );
         for (c, v) in q.columns.iter().zip(&q.rows[*i]) {
             let txt = v.to_string();
             let short = h(&txt.chars().take(500).collect::<String>());
@@ -496,30 +672,42 @@ fn grid(ws: &Workspace, q: &QueryResult, t: &str, order: &[usize]) -> String {
         }
         out.push_str("</tr>");
     }
-    out.push_str("</tbody></table></div>");
+    out.push_str("</tbody></table>");
     if order.is_empty() {
-        out.push_str(r#"<p class="blank">No matching rows</p>"#);
+        out.push_str(r#"<div class="blank"><h2>No matching rows</h2>"#);
+        if !grid.filter.is_empty() {
+            out.push_str(&sql_button(
+                "clear",
+                "btn",
+                "close",
+                "Clear filter",
+                "Clear filter",
+            ));
+        }
+        out.push_str("</div>");
+    }
+    out.push_str("</div>");
+    if let Some(position) = grid.inspect {
+        out.push_str(&inspector(q, order, position));
     }
     let _ = write!(
         out,
-        r#"<div class="pages">{}–{} of {}<div class="fill"></div>"#,
-        (ws.offset + 1).min(order.len()),
-        (ws.offset + 25).min(order.len()),
+        r#"</div><div class="pages"><strong>{}–{} of {}</strong><span class="inspect-hint">Select a row number to inspect it</span><div class="fill"></div>"#,
+        (grid.offset + 1).min(order.len()),
+        (grid.offset + 25).min(order.len()),
         order.len()
     );
-    if ws.offset > 0 {
-        out.push_str(&button(
-            t,
+    if grid.offset > 0 {
+        out.push_str(&sql_button(
             "back",
-            &[],
             "btn",
             "back",
             "Previous page",
             "Previous",
         ));
     }
-    if order.len() > ws.offset + 25 {
-        out.push_str(&button(t, "next", &[], "btn", "next", "Next page", "Next"));
+    if order.len() > grid.offset + 25 {
+        out.push_str(&sql_button("next", "btn", "next", "Next page", "Next"));
     }
     out.push_str("</div>");
     out

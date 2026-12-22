@@ -1,6 +1,16 @@
 use super::*;
 use std::fmt::Write;
 
+impl Tab {
+    pub fn clear_filter(&mut self) {
+        self.searching = false;
+        self.filter.clear();
+        if let Some(Ok(q)) = &self.result {
+            self.order = ordered(q, "", self.sort);
+        }
+    }
+}
+
 impl Studio {
     pub fn results(&mut self, ui: &mut Ui, r: Rect) {
         let t = &mut self.tabs[self.active];
@@ -76,8 +86,10 @@ impl Studio {
                 Icon::Expand
             },
             "",
-            self.lang
-                .text("Expand or restore results", "Ergebnisbereich umschalten"),
+            self.lang.text(
+                "Expand or restore results  ·  F6",
+                "Ergebnisbereich umschalten  ·  F6",
+            ),
         ) {
             self.full = !self.full;
         }
@@ -135,7 +147,8 @@ impl Studio {
                     Icon::Filter
                 },
                 "",
-                self.lang.text("Filter results", "Ergebnis filtern"),
+                self.lang
+                    .text("Filter results  ·  Ctrl+F", "Ergebnis filtern  ·  Strg+F"),
             ) {
                 t.searching = !t.searching;
                 focus = t.searching;
@@ -145,7 +158,7 @@ impl Studio {
                 }
             }
             if t.searching {
-                let width = (right - x - 8.).clamp(60., 205.);
+                let width = (right - x - 94.).clamp(86., 205.);
                 if sidebar::search(
                     ui,
                     rect(right - width - 3., y - 15., width, 30.),
@@ -156,6 +169,16 @@ impl Studio {
                     self.lang,
                 ) {
                     t.order = ordered(q, &t.filter, t.sort);
+                }
+                let count = format!("{} / {}", t.order.len(), q.rows.len());
+                let color = if t.order.is_empty() { GOLD } else { ACC };
+                let cw = ui
+                    .painter()
+                    .layout_no_wrap(count.clone(), mono(12.5), color)
+                    .size()
+                    .x;
+                if right - x - width > cw + 20. {
+                    end(ui, right - width - 16., y, count, mono(12.5), color);
                 }
             } else {
                 let info = format!(
@@ -254,11 +277,40 @@ impl Studio {
                     );
                     u.label(RichText::new(e).font(mono(15.)));
                     u.label(
-                        RichText::new(self.lang.text(
-                            "Edit the query, then press Ctrl+Enter to run it again.",
-                            "Im Editor korrigieren und mit Strg+Enter erneut ausführen.",
-                        ))
+                        RichText::new(if t.preview {
+                            self.lang.text(
+                                "Nothing was saved. Edit the SQL and choose Preview again.",
+                                "Nichts gespeichert. SQL korrigieren und erneut Vorschau wählen.",
+                            )
+                        } else {
+                            self.lang.text(
+                                "Edit the query, then press Ctrl+Enter to run it again.",
+                                "Im Editor korrigieren und mit Strg+Enter erneut ausführen.",
+                            )
+                        })
                         .color(MUTED),
+                    );
+                }
+                Ok(_) if t.preview => {
+                    middle(
+                        ui,
+                        body.translate(vec2(0., -13.)),
+                        self.lang.text(
+                            "Preview complete · No changes saved",
+                            "Vorschau abgeschlossen · Nichts gespeichert",
+                        ),
+                        bold(16.),
+                        GOLD,
+                    );
+                    middle(
+                        ui,
+                        body.translate(vec2(0., 15.)),
+                        self.lang.text(
+                            "Run the SQL to apply your changes.",
+                            "Erst beim Ausführen werden Änderungen gespeichert.",
+                        ),
+                        font(14.),
+                        MUTED,
                     );
                 }
                 Ok(q) => match t.view {

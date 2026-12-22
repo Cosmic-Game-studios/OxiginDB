@@ -346,3 +346,94 @@ fn export_quotes_headers_multiline_values_and_nulls_in_filtered_sort_order() {
         )
     );
 }
+
+#[test]
+fn editor_keeps_drafts_and_result_state_when_navigating_tabs() {
+    let db = Database::memory();
+    db.execute("CREATE TABLE t(id INT PRIMARY KEY, label TEXT); INSERT INTO t VALUES (1,'one'), (2,'two'), (3,'three')").unwrap();
+    let mut session = Session::new(&db, true);
+    session.post("run", &[("sql", "SELECT * FROM t")]).unwrap();
+    session.post("filter", &[("filter", "e")]).unwrap();
+    session.post("sort:0", &[]).unwrap();
+    session.post("sort:0", &[]).unwrap();
+    session.post("inspect:0", &[]).unwrap();
+    assert!(session.html("").contains("<dd>three</dd>"));
+    let draft = "DELETE FROM t";
+    session.post("page:explorer", &[("sql", draft)]).unwrap();
+    session.post("new", &[]).unwrap();
+    assert!(session.state.grid().filter.is_empty());
+    assert!(session.state.grid().inspect.is_none());
+    session.post("tab:0", &[]).unwrap();
+    assert_eq!(session.state.grid().filter, "e");
+    assert_eq!(session.state.grid().sort, Some((0, true)));
+    assert!(session.html("").contains("Draft changed"));
+    session.post("close", &[]).unwrap();
+    session.post("undo_close", &[]).unwrap();
+    assert_eq!(session.state.tabs[session.state.current].sql, draft);
+    assert!(!session.state.tabs[session.state.current].executed);
+    assert_eq!(db.execute("SELECT * FROM t").unwrap().rows.len(), 3);
+}
+
+#[test]
+fn stale_editor_form_cannot_commit_twice_or_change_the_current_sheet() {
+    let db = Database::memory();
+    db.execute("CREATE TABLE t(n INT)").unwrap();
+    let mut session = Session::new(&db, true);
+    let insert = [("epoch", "0"), ("sql", "INSERT INTO t VALUES(1)")];
+    session.post("commit", &insert).unwrap();
+    assert!(
+        session
+            .post("commit", &insert)
+            .unwrap_err()
+            .contains("skipped")
+    );
+    session.post("new", &[]).unwrap();
+    assert!(session.post("commit", &insert).is_err());
+    assert_eq!(session.state.tabs[1].sql, "");
+    assert_eq!(db.execute("SELECT * FROM t").unwrap().rows.len(), 1);
+}
+
+#[test]
+fn inspect_full_values_and_follow_filtered_order_across_pages() {
+    let db = Database::memory();
+    let rows = (0..30)
+        .map(|i| format!("({i},'{}<unsafe> {i}',NULL,'')", "x".repeat(505)))
+        .collect::<Vec<_>>()
+        .join(",");
+    db.execute(&format!("CREATE TABLE t(id INT PRIMARY KEY, body TEXT, missing TEXT, empty TEXT); INSERT INTO t VALUES {rows}")).unwrap();
+    let mut session = Session::new(&db, false);
+    session
+        .post("run", &[("sql", "SELECT * FROM t ORDER BY id")])
+        .unwrap();
+    session.post("inspect:25", &[]).unwrap();
+    assert_eq!(session.state.grid().offset, 25);
+    let html = session.html("");
+    assert!(html.contains("&lt;unsafe&gt; 25</dd>"));
+    assert!(!html.contains("<unsafe>"));
+    assert!(html.contains("<em>NULL</em>") && html.contains("Empty string"));
+    session.post("filter", &[("filter", "no match")]).unwrap();
+    assert_eq!(session.state.grid().offset, 0);
+    assert!(session.state.grid().inspect.is_none());
+    assert!(session.post("inspect:0", &[]).is_err());
+    session.post("clear", &[]).unwrap();
+    assert_eq!(session.state.order().len(), 30);
+}
+
+#[test]
+fn similar_table_names_do_not_trigger_incompatible_demo_queries() {
+    let db = Database::memory();
+    db.execute("CREATE TABLE orders (sku INT); CREATE TABLE customers (email TEXT);")
+        .unwrap();
+    let mut session = Session::new(&db, true);
+    let home = session.html("");
+    assert!(session.state.issue.is_none());
+    assert!(home.contains("SHOW") && !home.contains("Recent orders"));
+    assert!(home.contains("Show columns of orders"));
+    session
+        .post(
+            "command",
+            &[("sql", "SELECT sku FROM orders"), ("command", "history")],
+        )
+        .unwrap();
+    assert_eq!(session.state.tabs[0].sql, "SELECT sku FROM orders");
+}
