@@ -4,6 +4,15 @@ use super::*;
 use crate::paged::Tx;
 use std::{collections::BinaryHeap, ops::Bound};
 
+#[path = "access.rs"]
+mod access;
+#[path = "extrema.rs"]
+mod extrema;
+#[path = "hash_join.rs"]
+mod hash_join;
+#[path = "late.rs"]
+mod late;
+
 type Probe = Option<(usize, Value)>;
 pub(crate) fn mutation<'a>(
     name: &'a str,
@@ -181,6 +190,17 @@ impl<'a> Results<'a> {
             self.seen += 1;
             return Ok(true);
         }
+        if self.sorted
+            && self.best.len() >= self.limit.saturating_add(self.offset)
+            && let Some(worst) = self.best.peek()
+            && !out
+                .ordering(|i| r.at(out.fields[i].col.unwrap()).cmp(&worst.row[i]))
+                .is_lt()
+        {
+            // Existing equal-key records arrived first and win ties.
+            self.seen += 1;
+            return Ok(true);
+        }
         let fields = if self.sorted {
             &out.fields[..]
         } else {
@@ -290,6 +310,9 @@ pub(crate) fn select(
         .map(|j| BoundJoin::bind(&layout, j))
         .transpose()?;
     let out = Output::bind(&layout, q)?;
+    if let Some(result) = extrema::select(tx, name, &scan, &out, q, explain)? {
+        return Ok(result);
+    }
     let count = join.is_none()
         && q.filter.is_none()
         && out.groups.is_empty()
@@ -307,18 +330,26 @@ pub(crate) fn select(
             .map(|c| (c, *desc)),
         _ => None,
     };
-    let probe = scan.seek.as_ref().map(|s| s.col);
-    let by_order = ordering.filter(|(i, _)| probe.is_none_or(|c| c == *i));
-    let mut col = by_order.map(|p| p.0).or(probe);
-    if col.is_none() {
-        col = scan
-            .predicate
-            .as_ref()
-            .and_then(|p| ordered::indexed_column(p, left.1));
-    }
-    let mut bounds = None;
-    let mut index_count = false;
-    let mut empty = false;
+    let path = access::choose(tx, name, &scan, ordering)?;
+    let by_order = path.as_ref().and_then(|p| p.descending);
+    let bounds = path.as_ref().map(|p| &p.bounds);
+    let empty = path.as_ref().is_some_and(|p| p.empty);
+    let point = path.as_ref().is_some_and(|p| p.point);
+    let index_count = path.as_ref().is_some_and(|p| p.exact)
+        && join.is_none()
+        && out.groups.is_empty()
+        && out.fields.iter().all(|f| f.col.is_none());
+    let skip = q.offset > 0
+        && join.is_none()
+        && !out.grouped
+        && (by_order.is_some() || out.order.is_empty() && (point || bounds.is_none()))
+        && path.as_ref().map_or(scan.predicate.is_none(), |p| p.exact);
+    let masked = bounds.is_none() && join.is_none() && !skip && !count;
+    let deferred = masked
+        && !out.grouped
+        && !out.order.is_empty()
+        && q.limit
+            .is_some_and(|n| n <= 256 && n.saturating_add(q.offset) <= 16384);
     let mut op = if count {
         if out.fields.iter().all(|f| f.col.is_none()) {
             "Paged Catalog Count"
@@ -329,32 +360,44 @@ pub(crate) fn select(
         "Paged Table Scan"
     };
     let mut details = name.clone();
-    if let Some(i) = col {
-        let span = ordered::Span::new(&scan, i);
-        empty = span.empty;
-        if span.bounded() || by_order.is_some() {
-            bounds = Some(tx.bounds(name, i, &span.lo, &span.hi)?);
-            index_count = span.exact
-                && join.is_none()
-                && out.groups.is_empty()
-                && out.fields.iter().all(|f| f.col.is_none());
-            op = if index_count {
-                "Paged Index Count"
-            } else if probe.is_some() {
-                "Paged Index Seek"
-            } else {
-                "Paged Index Range"
-            };
-            let idx = if left.1.primary == Some(i) {
-                "PRIMARY"
-            } else {
-                left.1
-                    .indexes
-                    .iter()
-                    .find(|(_, idx)| idx.col == i)
-                    .map_or("Index", |(n, _)| n)
-            };
-            details = format!("{name}.{} · {idx}", left.1.columns[i].name);
+    if let Some(p) = &path {
+        let i = p.column;
+        op = if index_count {
+            "Paged Index Count"
+        } else if point {
+            "Paged Index Seek"
+        } else {
+            "Paged Index Range"
+        };
+        let idx = if left.1.primary == Some(i) {
+            "PRIMARY"
+        } else {
+            left.1
+                .indexes
+                .iter()
+                .find(|(_, idx)| idx.col == i)
+                .map_or("Index", |(n, _)| n)
+        };
+        details = format!("{name}.{} · {idx}", left.1.columns[i].name);
+        if p.compared > 1 {
+            details.push_str(&format!(" · {} bounded index probes", p.compared))
+        }
+        if !p.exact {
+            details.push_str(" · recheck WHERE");
+        }
+    }
+    let mut hash = None;
+    let mut planned_hash = false;
+    if let (Some(j), Some(src)) = (&join, &q.join)
+        && !empty
+        && q.limit != Some(0)
+        && tx.count(name)? > 0
+    {
+        let rhs = &src.source.table;
+        if explain {
+            planned_hash = hash_join::eligible(tx, rhs, left.1, j)?
+        } else {
+            hash = hash_join::build(tx, rhs, left.1, j)?;
         }
     }
     let mut result = QueryResult::default();
@@ -373,19 +416,29 @@ pub(crate) fn select(
     };
     step(op, &details);
     if let Some(j) = &join {
-        step(
-            if j.table.indexed(j.rhs) {
-                "Paged Index Join"
-            } else {
-                "Nested Loop Join"
-            },
-            "Snapshot-consistent join",
-        )
+        if j.table.indexed(j.rhs) {
+            step("Paged Index Join", "Probe the right-side index")
+        } else if hash.is_some() || planned_hash {
+            step(
+                "Paged Hash Join",
+                "Falls back to nested loop if memory or skew limits are reached",
+            )
+        } else {
+            step("Nested Loop Join", "Snapshot-consistent join")
+        }
+    }
+    if skip {
+        step("Early Offset", "Skip before fetching or decoding rows")
     }
     if out.grouped && !count && !index_count {
         step("Aggregate", "Streaming aggregates")
     }
-    if !out.order.is_empty() && by_order.is_none() && !count {
+    if deferred {
+        step(
+            "Late Top-K",
+            "Keep sort keys and row IDs, fetch only the result page",
+        )
+    } else if !out.order.is_empty() && by_order.is_none() && !count {
         step("Sort", "Bounded by LIMIT + OFFSET")
     }
     if q.limit.is_some() {
@@ -399,7 +452,7 @@ pub(crate) fn select(
     if q.limit == Some(0) {
         return Ok(result);
     }
-    if index_count && let Some(b) = &bounds {
+    if index_count && let Some(b) = bounds {
         if q.offset == 0 {
             let n = if empty { 0 } else { tx.index_count(b)? };
             result.rows.push(vec![Value::Int(n); out.names.len()]);
@@ -425,7 +478,14 @@ pub(crate) fn select(
         }
         return Ok(result);
     }
+    if deferred {
+        result.rows = late::top(tx, name, &scan, &out, q)?;
+        return Ok(result);
+    }
     let mut results = Results::new(q, &out, by_order.is_some());
+    if skip {
+        results.offset = 0;
+    }
     let nulls = vec![Value::Null; right.map_or(0, |(_, t)| t.columns.len())];
     if !empty {
         let visit = |_: u64, row: &Row| {
@@ -440,6 +500,9 @@ pub(crate) fn select(
             if let (Some(j), Some(src)) = (&join, &q.join) {
                 let mut matched = false;
                 let key = &row[j.lhs];
+                if let Some(h) = &hash {
+                    return h.visit(key, &nulls, emit);
+                }
                 if *key != Value::Null {
                     let other = &src.source.table;
                     let exact = if j.table.indexed(j.rhs) {
@@ -470,13 +533,24 @@ pub(crate) fn select(
                 emit(&[])
             }
         };
-        if let Some(b) = &bounds
+        if skip {
+            tx.visit_page(
+                name,
+                bounds,
+                by_order.unwrap_or(false),
+                q.offset,
+                q.limit.unwrap_or(usize::MAX),
+                visit,
+            )?;
+        } else if masked {
+            tx.visit_masked(name, &late::mask(&scan, &out, false), visit)?;
+        } else if let Some(b) = bounds
             && by_order.is_none()
-            && probe.is_none()
+            && !point
         {
             tx.visit_candidates(name, b, visit)?;
         } else {
-            tx.visit(name, bounds.as_ref(), by_order.is_some_and(|p| p.1), visit)?;
+            tx.visit(name, bounds, by_order.unwrap_or(false), visit)?;
         }
     }
     result.rows = results.finish()?;

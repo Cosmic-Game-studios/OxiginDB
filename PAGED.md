@@ -106,12 +106,14 @@ Staging covers one row per INSERT or an UPDATE or DELETE selecting one existing 
 
 ## Query and memory behavior
 
+See the [query optimizer guide](docs/QueryOptimizer.md) for eligibility rules, guarantees, limits and examples of `EXPLAIN` plans.
+
 - **Cache and memory.** The setting is a target for the storage page cache. Process memory also includes the schema, transaction bookkeeping, request strings, decoded rows, results, application state and allocator overhead. The operating system may cache files separately. See the [measured working sets and file sizes](benchmarks/paged/README.md).
 - **Reading.** Reads use snapshots. Ordered B-tree ranges can stop at a limit. Unordered ranges keep up to 16,384 candidate row IDs to restore insertion order, with a sequential fallback. An exact index-only `COUNT(*)` can skip reading the matching payloads. Without a filter or join, eligible counts and integer sums or averages use totals maintained on every write.
 - **Results.** A SQL query budgets approximately 16 MiB for retained result rows, grouping or sort state. Over-budget queries return an error. For large exports use an indexed key, for example `SELECT * FROM orders WHERE id > 1000 ORDER BY id LIMIT 250`, advancing the last seen ID on each request. Separate requests can observe different commits.
 - **Writing.** Updates, deletes and index creation scan in chunks of up to 256 rows targeting 256 KiB. Large individual records and the caller's full SQL or CSV input can exceed that target. Long transactions or old snapshots can hold disk space for older pages.
 - **Indexes.** Primary keys are indexed automatically. Use `CREATE INDEX` for repeated filters and `CREATE UNIQUE INDEX` to enforce uniqueness. Each adds storage and write cost. Classic's learned hash indexes and column caches are separate mechanisms. Paged never creates a durable secondary index as a side effect of a read.
-- **Analysis.** [Exact column profiles](ANALYTICS.md) can spill temporary distinct sets to disk. A join without a suitable right-side index can scan the right table repeatedly. [Vector search](VECTOR.md) streams the selected collection and keeps the best candidates. Cost grows with collection size.
+- **Analysis.** [Exact column profiles](ANALYTICS.md) can spill temporary distinct sets to disk. A same-type equality join without a suitable right-side index may use a separate 8 MiB temporary hash table. If the build is too large or skewed, nested loops can scan the right table repeatedly. [Vector search](VECTOR.md) streams the selected collection and keeps the best candidates. Cost grows with collection size.
 
 ## Failure testing
 

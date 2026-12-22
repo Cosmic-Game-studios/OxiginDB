@@ -15,6 +15,10 @@ The [HTTP API](../API.md) shares Web's open database handles. Each key pins one 
 
 Studio and Web embed the library independently. Paged allows multiple local processes with separate page caches. Classic holds a lifetime file lock. The [PostgreSQL wire server](../POSTGRES.md) and [replication tool](../REPLICATION.md) are separate binaries with distinct responsibilities.
 
+## Query planning
+
+The [query optimizer guide](QueryOptimizer.md) covers index selection, prefix bounds, endpoint aggregation, bounded hash joins, early pagination and stable top-K selection. The [paired experiments](../benchmarks/query/README.md) include Paged and Classic plans before and after the 0.5 update.
+
 ## Paged storage and snapshots
 
 [Read snapshots](../src/paged/read.rs) reuse a validated schema across queries. [Speculative writes](../src/paged/parallel.rs) separate work on a reader version from publication. See the [correctness arguments](Correctness.md), [parallel API](../PAGED.md#parallel-requests) and [import verifier](../src/migration/proof.rs).

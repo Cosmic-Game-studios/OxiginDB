@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "OxiginDB local HTTP API",
-    "version": "0.4.0-pre-preview",
+    "version": "0.5.0-pre-preview",
     "description": "OxiginWeb serves this API on loopback. Each bearer key grants read or write access to one database. Write access includes read access. GET requests have no body. POST requests require application/json. Query strings are rejected. Request bodies and serialized success responses are each limited to 1 MiB."
   },
   "servers": [

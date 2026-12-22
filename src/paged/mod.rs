@@ -10,6 +10,7 @@ mod change;
 mod parallel;
 pub use parallel::WriteIntent;
 mod copy;
+mod edge;
 mod file;
 mod keys;
 mod read;
@@ -266,6 +267,16 @@ impl<'a> Tx<'a> {
             Ok((self.count(name)? as i64, 0))
         }
     }
+    pub(crate) fn sample_count(&self, b: &Bounds, cap: usize) -> Db<usize> {
+        if b.0 >= b.1 {
+            return Ok(0);
+        }
+        self.data.range(b)?.take(cap).try_fold(0usize, |n, entry| {
+            entry.map_err(err)?;
+            Ok(n + 1)
+        })
+    }
+
     pub(crate) fn count(&self, name: &str) -> Db<usize> {
         Ok(self.relation(name)?.count)
     }

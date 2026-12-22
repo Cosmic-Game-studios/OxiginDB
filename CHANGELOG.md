@@ -1,5 +1,17 @@
 # Release history
 
+## [v0.5.0 · Pre-Preview](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.5.0-pre-preview)
+
+- Select Paged index paths with unique-key bounds and bounded probes. Use literal LIKE prefixes in both storage engines.
+- Read [indexed MIN and MAX](docs/Extrema.md) from B-tree endpoints. Apply [OFFSET](docs/Pagination.md) before row fetching when the index fully describes the page.
+- Use [bounded hash joins](docs/HashJoin.md) for eligible Paged equality joins. Retain the existing nested-loop fallback for unsupported or oversized inputs.
+- Delay materializing payloads on small sorted Paged pages. Reduce candidate buffering and sort only the requested window on [Classic and memory](docs/ClassicTopK.md).
+- Add [semantic proofs and cost bounds](docs/QueryOptimizer.md), [12,818 independent result checks](tests/query_equivalence.rs) and [paired benchmarks](benchmarks/query/README.md) against 0.4.0.
+
+**Upgrade.** Existing 0.4.0 storage formats and SQL syntax are unchanged. Plan labels can change. Back up test files and close older processes before updating.
+
+[Windows x64 download](https://github.com/Cosmic-Game-studios/OxiginDB/releases/download/v0.5.0-pre-preview/OxiginDB-0.5.0-pre-preview-Windows-x64.zip)
+
 ## [v0.4.0 · Pre-Preview](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.4.0-pre-preview)
 
 - Create tables with a guided form in Web and Studio. See local files, storage and tables together in the [Databases workspace](WEB.md#create-and-switch-databases).

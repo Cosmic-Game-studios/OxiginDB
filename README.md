@@ -1,8 +1,8 @@
 <h1 align="center"><img src="docs/oxigindb.svg" width="100%" alt="OxiginDB — A local database written in Rust"></h1>
 
 <p align="center">
-  <strong>v0.4.0 · Pre-Preview</strong> &nbsp;·&nbsp;
-  <a href="https://github.com/Cosmic-Game-studios/OxiginDB/releases/download/v0.4.0-pre-preview/OxiginDB-0.4.0-pre-preview-Windows-x64.zip"><strong>Download for Windows x64</strong></a> &nbsp;·&nbsp;
+  <strong>v0.5.0 · Pre-Preview</strong> &nbsp;·&nbsp;
+  <a href="https://github.com/Cosmic-Game-studios/OxiginDB/releases/download/v0.5.0-pre-preview/OxiginDB-0.5.0-pre-preview-Windows-x64.zip"><strong>Download for Windows x64</strong></a> &nbsp;·&nbsp;
   <a href="#build-from-source">Build from source</a> &nbsp;·&nbsp;
   <a href="docs/Architecture.md">Architecture</a> &nbsp;·&nbsp;
   <a href="LICENSE">MIT license</a>
@@ -23,7 +23,13 @@ If OxiginDB would help you, **[tell me what you would use it for](https://github
 
 [![The Databases workspace showing a verified inventory import, table sizes and local files](docs/Databases.png)](WEB.md#create-and-switch-databases)
 
-## New in 0.4.0
+## New in 0.5.0
+
+**Faster SQL queries.** Paged can choose a selective key even when a broad filter comes first, seek directly to indexed minima and maxima, count matching prefixes and skip rows before fetching a page. An unindexed equality join can use an 8 MiB hash table. Both storage engines reduce sorting work for limited results.
+
+In six paired runs against 0.4.0, **eight of twelve queries improved in every pair** at both P50 and P95. For example, on 8,192 Paged rows, a broad filter plus a primary key took 6.75 µs instead of 2,978.20 µs at the median. A Classic join took 45.45 µs instead of 44.45 µs. The [full benchmark](benchmarks/query/README.md) lists the exact datasets and controls. [Inspect query plans and correctness arguments](docs/QueryOptimizer.md).
+
+## Create a database or bring your data
 
 **Start without writing SQL.** In Web, open **Databases → New database**. Name your database, keep **Paged** selected and use the form to create your first table. In Studio, press **Ctrl+Shift+T**. Choose a primary key, set required columns and create the table or open its SQL. [Studio example](docs/New-table.png) · [Phone layout](docs/Mobile-Web.png)
 
@@ -63,7 +69,7 @@ If OxiginDB would help you, **[tell me what you would use it for](https://github
 
 ## Start here
 
-Extract the [Windows package](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.4.0-pre-preview) into a writable folder. Pick the interface you want to explore. The MCP process connects to the running Web server.
+Extract the [Windows package](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.5.0-pre-preview) into a writable folder. Pick the interface you want to explore. The MCP process connects to the running Web server.
 
 | Interface | Start | Try this first |
 | --- | --- | --- |
@@ -113,6 +119,8 @@ To keep the readings, create a file and run the same example against it. The fir
 Look for **Index Seek** in the plan. Open `rooms.oxdb` with **Open** in Studio to inspect the table. To start fresh in the browser, choose **New database** as Admin and enter a name without the extension.
 
 ## Performance in the Pre-Preview
+
+The [single-client SQL benchmarks](benchmarks/query/README.md) compare v0.5.0 with v0.4.0 on fresh Paged and Classic files. The [measurements](benchmarks/query/results.csv) include execution plans and timing distributions for 127,488 calls.
 
 The [six-pair contention tests](benchmarks/contention/README.md) used fresh Paged files on one Windows machine. Each of eight clients issued individual prepared calls on a shared handle. All 144 databases passed verification after reopening.
 

@@ -828,35 +828,63 @@ impl Output {
         let k = query
             .offset
             .saturating_add(query.limit.unwrap_or(usize::MAX));
+        let batch = k.saturating_mul(2);
+        let (first, descending) = self.order[0];
+        let first_col = self.fields[first].col.unwrap();
+        let better = if descending {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
         let mut rows = Vec::new();
         let mut ordinal = 0usize;
-        let cmp = |(ia, a): &(usize, Record<'a>), (ib, b): &(usize, Record<'a>)| {
+        let keys = |a: Record, b: Record| {
             self.ordering(|i| {
                 let c = self.fields[i].col.unwrap();
                 a.at(c).cmp(b.at(c))
             })
-            .then(ia.cmp(ib))
         };
-        // Bounded top-k selection in batches. The input ordinal breaks ties
-        // consistently, even after partitioning an unsorted batch.
+        let cmp = |(ia, a): &(usize, Record<'a>), (ib, b): &(usize, Record<'a>)| {
+            keys(*a, *b).then(ia.cmp(ib))
+        };
+        // A previous Kth row remains a safe rejection boundary as the top K
+        // can only improve. Cache its first key to keep the common case cheap.
+        let mut cutoff: Option<(&Value, Record)> = None;
         scan.visit(join, |r| {
+            if let Some((key, boundary)) = cutoff {
+                let competitive = match r.at(first_col).cmp(key) {
+                    // A later ordinal always loses a tie on all sort keys.
+                    Ordering::Equal => self.order.len() > 1 && keys(r, boundary).is_lt(),
+                    ord => ord == better,
+                };
+                if !competitive {
+                    return true;
+                }
+            }
             rows.push((ordinal, r));
             ordinal += 1;
-            if rows.len() >= k.saturating_mul(2) {
-                rows.select_nth_unstable_by(k, cmp);
+            if rows.len() == batch {
+                let (_, &mut (_, boundary), _) = rows.select_nth_unstable_by(k - 1, cmp);
+                cutoff = Some((boundary.at(first_col), boundary));
                 rows.truncate(k);
             }
             true
         });
+        if query.offset >= rows.len() {
+            return Vec::new();
+        }
         if rows.len() > k {
             rows.select_nth_unstable_by(k, cmp);
             rows.truncate(k);
         }
-        rows.sort_unstable_by(cmp);
-        rows.into_iter()
-            .skip(query.offset)
-            .map(|(_, r)| self.project(r))
-            .collect()
+        // Partition away a skipped prefix without sorting it. Only the
+        // actual result page gets sorted and its projected values cloned.
+        if query.offset > 0 {
+            rows.select_nth_unstable_by(query.offset, cmp);
+        }
+        let page = &mut rows[query.offset..];
+        page.sort_unstable_by(cmp);
+        page.iter().map(|(_, r)| self.project(*r)).collect()
     }
 }
 

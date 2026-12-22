@@ -26,6 +26,11 @@ pub(super) fn indexed_column(p: &Predicate, table: &Table) -> Option<usize> {
     use Term::{Col, Val};
     match p {
         Predicate::And(a, b) => indexed_column(a, table).or_else(|| indexed_column(b, table)),
+        Predicate::Compare(Col(i), Op::Like, Val(Value::Text(s)))
+            if table.indexed(*i) && !s.starts_with(['%', '_']) =>
+        {
+            Some(*i)
+        }
         Predicate::Compare(Col(i), Op::Gt | Op::Ge | Op::Lt | Op::Le | Op::Eq, Val(_))
         | Predicate::Compare(Val(_), Op::Gt | Op::Ge | Op::Lt | Op::Le | Op::Eq, Col(i))
         | Predicate::IsNull(Col(i), _)
@@ -77,6 +82,38 @@ impl Span {
         }
     }
 
+    // UTF-8 byte order agrees with Unicode scalar order. The first
+    // successor after every string with prefix p increments its rightmost
+    // non-maximum scalar, skipping surrogate code points, then truncates.
+    fn like_prefix(&mut self, pattern: &str) -> bool {
+        let Some(end) = pattern.find(['%', '_']) else {
+            let literal = Value::Text(pattern.into());
+            self.lower(&literal, true);
+            self.upper(&literal, true);
+            return true;
+        };
+        if end == 0 {
+            return false;
+        }
+        let prefix = &pattern[..end];
+        self.lower(&Value::Text(prefix.into()), true);
+        for (i, c) in prefix.char_indices().rev() {
+            if c == char::MAX {
+                continue;
+            }
+            let next = if c == '\u{d7ff}' {
+                '\u{e000}'
+            } else {
+                char::from_u32(c as u32 + 1).unwrap()
+            };
+            let mut hi = prefix[..i].to_owned();
+            hi.push(next);
+            self.upper(&Value::Text(hi), false);
+            break;
+        }
+        pattern[end..].bytes().all(|c| c == b'%')
+    }
+
     fn restrict(&mut self, table: &Table, p: &Predicate) -> bool {
         use Term::{Col, Val};
         let (op, v) = match p {
@@ -93,6 +130,9 @@ impl Span {
                     self.upper(&Value::Null, true)
                 }
                 return true;
+            }
+            Predicate::Compare(Col(i), Op::Like, Val(Value::Text(pattern))) if *i == self.col => {
+                return self.like_prefix(pattern);
             }
             Predicate::Compare(Col(i), op, Val(v)) if *i == self.col => (*op, *v),
             Predicate::Compare(Val(v), op, Col(i)) if *i == self.col => (
@@ -120,6 +160,11 @@ impl Span {
             (&*key, ty),
             (Value::Real(_), crate::DataType::Int) | (Value::Int(_), crate::DataType::Real)
         ) {
+            // No value in the indexed domain can equal this literal.
+            if op == Op::Eq {
+                self.empty = true;
+                return true;
+            }
             return false;
         }
         match op {

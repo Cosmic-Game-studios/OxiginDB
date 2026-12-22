@@ -1,4 +1,4 @@
-# OxiginDB Web · v0.4.0 · Pre-Preview
+# OxiginDB Web · v0.5.0 · Pre-Preview
 
 Open the Windows executable to run a database and its browser interface on the same computer. Leave the console open while you work. Press **Ctrl+C** in that console to stop the server.
 

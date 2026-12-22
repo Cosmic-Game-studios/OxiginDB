@@ -1,7 +1,10 @@
 //! Order-preserving B-tree keys. The final eight bytes of each posting
 //! are the stable row ID (tie-breaker). SQL NULL sorts before other values.
 use super::*;
-use std::ops::Bound;
+use std::{
+    iter::{Peekable, Rev},
+    ops::Bound,
+};
 
 pub(crate) struct Bounds(pub(super) Vec<u8>, pub(super) Vec<u8>);
 pub(super) fn tree(root: u64) -> Vec<u8> {
@@ -118,10 +121,17 @@ pub(super) fn encode(row: &Row, out: &mut Vec<u8>) -> Db<()> {
     }
     Ok(())
 }
-pub(super) fn decode(mut bytes: &[u8], r: &Relation) -> Db<Row> {
-    const BAD: &str = "Damaged Paged row.";
+pub(super) fn decode(bytes: &[u8], r: &Relation) -> Db<Row> {
     let mut row = Vec::with_capacity(r.columns.len());
-    for col in &r.columns {
+    decode_into(bytes, r, &[], &mut row)?;
+    Ok(row)
+}
+// An empty mask means every field. Keep original column positions so bound
+// expressions need no rewriting. Skipped text is still validated as UTF-8.
+fn decode_into(mut bytes: &[u8], r: &Relation, mask: &[bool], row: &mut Row) -> Db<()> {
+    const BAD: &str = "Damaged Paged row.";
+    row.clear();
+    for (i, col) in r.columns.iter().enumerate() {
         let v = match bytes.split_off_first().ok_or(BAD)? {
             0 if col.nullable => Value::Null,
             1 => match col.ty {
@@ -144,11 +154,13 @@ pub(super) fn decode(mut bytes: &[u8], r: &Relation) -> Db<Row> {
                 DataType::Text => {
                     let n =
                         u32::from_le_bytes(bytes.split_off(..4).ok_or(BAD)?.try_into().unwrap());
-                    Value::Text(
-                        std::str::from_utf8(bytes.split_off(..n as usize).ok_or(BAD)?)
-                            .map_err(err)?
-                            .into(),
-                    )
+                    let text = std::str::from_utf8(bytes.split_off(..n as usize).ok_or(BAD)?)
+                        .map_err(err)?;
+                    if mask.is_empty() || mask[i] {
+                        Value::Text(text.into())
+                    } else {
+                        Value::Null
+                    }
                 }
             },
             _ => return Err(BAD.into()),
@@ -158,10 +170,33 @@ pub(super) fn decode(mut bytes: &[u8], r: &Relation) -> Db<Row> {
     if !bytes.is_empty() {
         return Err(BAD.into());
     }
-    Ok(row)
+    Ok(())
 }
 
 impl Tx<'_> {
+    pub(crate) fn visit_masked(
+        &self,
+        name: &str,
+        mask: &[bool],
+        mut emit: impl FnMut(u64, &Row) -> Db<bool>,
+    ) -> Db<()> {
+        let t = self.relation(name)?;
+        if mask.len() != t.columns.len() {
+            return Err("Invalid column mask.".into());
+        }
+        let mut row = Vec::with_capacity(t.columns.len());
+        for entry in self.data.range(&Bounds::rows(t.root))? {
+            let (k, v) = entry.map_err(err)?;
+            decode_into(v.value(), t, mask, &mut row)?;
+            if !emit(row_id(k.value())?, &row)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn row_by_id(&self, name: &str, id: u64) -> Db<Row> {
+        self.fetch(self.relation(name)?, id)
+    }
     /// Validate the complete posting set in the same snapshot as the rows.
     /// Every (value, id) key is canonical, and a tree cannot contain the same
     /// key twice. Equal cardinality then rules out missing rows as well.
@@ -237,7 +272,7 @@ impl Tx<'_> {
         })
         .map(|_| ())
     }
-    fn fetch(&self, t: &Relation, id: u64) -> Db<Row> {
+    pub(super) fn fetch(&self, t: &Relation, id: u64) -> Db<Row> {
         let row = self
             .data
             .lookup(&row_key(t.root, id))?
@@ -282,15 +317,55 @@ impl Tx<'_> {
         name: &str,
         span: Option<&Bounds>,
         descending: bool,
+        emit: impl FnMut(u64, &Row) -> Db<bool>,
+    ) -> Db<bool> {
+        self.visit_page(name, span, descending, 0, usize::MAX, emit)
+    }
+
+    /// Push a page down only when each cursor entry contributes one result
+    /// in this order. A false return means the visitor or LIMIT stopped us.
+    pub(crate) fn visit_page(
+        &self,
+        name: &str,
+        span: Option<&Bounds>,
+        descending: bool,
+        mut skip: usize,
+        mut limit: usize,
         mut emit: impl FnMut(u64, &Row) -> Db<bool>,
     ) -> Db<bool> {
         let t = self.relation(name)?;
-        let rows = Bounds::rows(t.root);
-        let b = span.unwrap_or(&rows);
+        if limit == 0 {
+            return Ok(false);
+        }
+        if skip > 0 && skip >= t.count {
+            return Ok(true);
+        }
+        let mut rows;
+        let b = if let Some(bounds) = span {
+            bounds
+        } else {
+            rows = Bounds::rows(t.root);
+            // IDs start at zero and are never reused. If every allocated
+            // ID is live, the row at this rank is known without a scan.
+            if skip > 0 && t.next == t.count as u64 {
+                rows.0 = row_key(t.root, skip as u64);
+                skip = 0;
+            }
+            &rows
+        };
         if b.0 >= b.1 {
             return Ok(true);
         }
-        let cursor = self.data.range(b)?;
+        let mut deliver = |key: &[u8], encoded: Option<&[u8]>| -> Db<bool> {
+            let id = row_id(key)?;
+            let row = match encoded {
+                Some(bytes) => decode(bytes, t)?,
+                None => self.fetch(t, id)?,
+            };
+            limit -= 1;
+            Ok(emit(id, &row)? && limit != 0)
+        };
+        let mut cursor = self.data.range(b)?;
         if descending && span.is_some() {
             // Visit equal keys in insertion order, including NULL, even on a
             // backwards scan. Reseek a duplicate run instead of buffering it.
@@ -298,39 +373,104 @@ impl Tx<'_> {
             while let Some(item) = cursor.next() {
                 let (k, _) = item.map_err(err)?;
                 let k = k.value();
-                let id = row_id(k)?;
+                if k.len() < 17 {
+                    return Err("Truncated row pointer.".into());
+                }
                 let key = &k[..k.len() - 8];
-                let same = |prev: &[u8]| prev.len() == k.len() && prev.starts_with(key);
-                if matches!(cursor.peek(),Some(Ok((prev,_))) if same(prev.value())) {
+                let same = |c: &mut Peekable<Rev<Cursor<'_>>>| {
+                    matches!(c.peek(), Some(Ok((p, _)))
+                        if p.value().len() == k.len() && p.value().starts_with(key))
+                };
+                // A whole skipped run needs no forward seek. When OFFSET
+                // cuts a run in two, apply its remaining skip from the
+                // *front* of that run to preserve the stable tie order.
+                let inside = skip;
+                if skip > 0 {
+                    skip -= 1;
+                    while skip > 0 && same(&mut cursor) {
+                        cursor.next();
+                        skip -= 1;
+                    }
+                }
+                if same(&mut cursor) {
                     let group = Bounds::prefix(key.to_vec());
-                    for entry in self.data.range(&group)? {
+                    let mut forward = self.data.range(&group)?;
+                    for entry in forward.by_ref().take(inside) {
+                        entry.map_err(err)?;
+                    }
+                    for entry in forward {
                         let (p, _) = entry.map_err(err)?;
-                        let rid = row_id(p.value())?;
-                        if !emit(rid, &self.fetch(t, rid)?)? {
+                        if !deliver(p.value(), None)? {
                             return Ok(false);
                         }
                     }
-                    while matches!(cursor.peek(),Some(Ok((prev,_))) if same(prev.value())) {
+                    while same(&mut cursor) {
                         cursor.next();
                     }
-                } else if !emit(id, &self.fetch(t, id)?)? {
+                } else if inside == 0 && !deliver(k, None)? {
                     return Ok(false);
                 }
             }
         } else {
+            // Do not let Iterator::skip discard I/O errors in the prefix.
+            for entry in cursor.by_ref().take(skip) {
+                entry.map_err(err)?;
+            }
             for item in cursor {
                 let (k, v) = item.map_err(err)?;
-                let id = row_id(k.value())?;
-                let row = if span.is_some() {
-                    self.fetch(t, id)?
-                } else {
-                    decode(v.value(), t)?
-                };
-                if !emit(id, &row)? {
+                if !deliver(k.value(), span.is_none().then(|| v.value()))? {
                     return Ok(false);
                 }
             }
         }
         Ok(true)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn page_does_not_fetch_or_decode_outside_its_window() -> Db<()> {
+    let dir = tempfile::tempdir().map_err(err)?;
+    let db = Database::create_paged(dir.path().join("page.oxdb"), 1 << 20)?;
+    db.execute(
+        "CREATE TABLE t(id INT PRIMARY KEY, label TEXT);
+         CREATE INDEX labels ON t(label);
+         INSERT INTO t VALUES (1,NULL),(2,NULL),(3,NULL),(4,NULL),(5,NULL);
+         DELETE FROM t WHERE id=2",
+    )?;
+    // Tripwires in an uncommitted test snapshot. A skipped lookup would
+    // encounter a dangling posting. A scan past LIMIT would do the same.
+    let w = db.disk.as_ref().unwrap().db.begin_write().map_err(err)?;
+    {
+        let mut tx = Tx::new(Map::Writer(w.open_table(DATA).map_err(err)?))?;
+        let root = tx.relation("t")?.root;
+        let bounds = tx.bounds("t", 1, &Bound::Unbounded, &Bound::Unbounded)?;
+        for id in [0, 4] {
+            tx.data.remove(&row_key(root, id))?;
+        }
+        let page = |tx: &Tx<'_>, span, desc| {
+            let mut ids = Vec::new();
+            let exhausted = tx.visit_page("t", span, desc, 1, 2, |id, _| {
+                ids.push(id);
+                Ok(true)
+            })?;
+            assert!(!exhausted);
+            assert_eq!(ids, [2, 3]);
+            Ok::<_, String>(())
+        };
+        page(&tx, Some(&bounds), false)?;
+        page(&tx, Some(&bounds), true)?;
+        assert!(
+            tx.visit("t", Some(&bounds), false, |_, _| Ok(true))
+                .is_err()
+        );
+        // The hole left by DELETE forces the sparse table cursor. Decode
+        // would fail on either of the two deliberately invalid payloads.
+        for id in [0, 4] {
+            tx.data.put(&row_key(root, id), &[])?;
+        }
+        page(&tx, None, false)?;
+        assert!(tx.visit("t", None, false, |_, _| Ok(true)).is_err());
+    }
+    w.abort().map_err(err)
 }

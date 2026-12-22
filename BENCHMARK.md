@@ -1,6 +1,8 @@
 # OxiginDB benchmarks
 
-For the latest Paged release, see [read and write latency at one, four and eight clients](benchmarks/contention/README.md). The report includes the raw results, per-request percentiles, commits and a separate shared snapshot test.
+For 0.5.0, see [twelve SQL query workloads](benchmarks/query/README.md) with six paired runs, [per-run times and plans](benchmarks/query/results.csv) and [correctness arguments](docs/QueryOptimizer.md). To repeat the current build's checks, run `cargo run --release --locked --no-default-features --example query_bench`.
+
+For 0.4.0, see [read and write latency at one, four and eight clients](benchmarks/contention/README.md). The report includes the raw results, per-request percentiles, commits and a separate shared snapshot test.
 
 See the [0.3.0 Classic comparison](benchmarks/engine/README.md), [Paged memory and restart tests](benchmarks/paged/README.md) and [SQLite microbenchmarks](benchmarks/sqlite/README.md). The original harness below uses Classic.
 
