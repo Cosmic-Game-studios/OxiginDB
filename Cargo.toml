@@ -1,6 +1,6 @@
 [package]
 name = "oxigindb"
-version = "0.3.0-pre-preview"
+version = "0.4.0-pre-preview"
 authors = ["Cosmic-Game-studios"]
 description = "Local Rust database with SQL, vector search, JSON, expiring keys, visual query editors, a REST API and MCP tools"
 repository = "https://github.com/Cosmic-Game-studios/OxiginDB"
@@ -8,14 +8,15 @@ license = "MIT"
 readme = "README.md"
 keywords = ["database", "sql", "embedded", "key-value", "documents"]
 categories = ["database-implementations"]
-include = ["src/**", "examples/**", "assets/**", "tests/**", "docs/**", "*.md", "LICENSE", "build.rs", "Cargo.toml", "Cargo.lock"]
+include = ["src/**", "examples/**", "assets/**", "tests/**", "docs/**", "tools/**", "*.md", "LICENSE", "build.rs", "Cargo.toml", "Cargo.lock"]
 edition = "2024"
 rust-version = "1.94"
 default-run = "oxigindb"
 
 [dependencies]
 redb = "5.0.1"
-sqlx = { version = "0.9.0", default-features = false, features = ["mysql","runtime-tokio","tls-native-tls"], optional = true }
+sqlx = { version = "0.9.0", default-features = false, features = ["mysql","postgres","runtime-tokio","tls-native-tls"], optional = true }
+futures-util = {version = "0.3", optional = true}
 ureq = { version = "2.12.1", default-features = false, optional = true }
 serde = {version = "1", features = ["derive"]}
 serde_json = {version = "1", features = ["float_roundtrip"]}
@@ -40,7 +41,7 @@ ico = "0.6"
 [features]
 default = ["studio","web","mcp","mysql","pg"]
 pg = ["dep:tokio"]
-mysql = ["dep:sqlx","dep:tokio"]
+mysql = ["dep:sqlx","dep:tokio","dep:futures-util"]
 mcp = ["dep:ureq"]
 web = ["dep:axum","dep:tokio","dep:webbrowser"]
 studio = ["dep:eframe","dep:rfd"]

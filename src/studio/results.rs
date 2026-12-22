@@ -362,34 +362,78 @@ impl Studio {
                     }
                 },
             }
+        } else if self.schema.tables.is_empty() {
+            let lang = self.lang;
+            middle(
+                ui,
+                body.translate(vec2(0., -37.)),
+                lang.text("Create your first table", "Erste Tabelle anlegen"),
+                bold(19.),
+                FG,
+            );
+            middle(
+                ui,
+                body.translate(vec2(0., -10.)),
+                lang.text(
+                    "Choose a name, columns and data types. No SQL required.",
+                    "Wähle Namen, Spalten und Datentypen. SQL ist dafür nicht nötig.",
+                ),
+                font(14.),
+                MUTED,
+            );
+            let mut buttons = child(
+                ui,
+                rect(body.left(), body.center().y + 10., body.width(), 38.),
+                "start",
+            );
+            let mut table = false;
+            let mut migrate = false;
+            let mut open = false;
+            let names = [
+                lang.text("Create table", "Tabelle erstellen"),
+                lang.text("Migrate…", "Migrieren…"),
+                lang.text("Open…", "Öffnen…"),
+            ];
+            let width = names
+                .iter()
+                .map(|name| {
+                    ui.painter()
+                        .layout_no_wrap((*name).to_owned(), bold(14.), FG)
+                        .size()
+                        .x
+                        + 2. * ui.spacing().button_padding.x
+                })
+                .sum::<f32>()
+                + 2. * ui.spacing().item_spacing.x;
+            buttons.horizontal_centered(|ui| {
+                ui.add_space(((body.width() - width) * 0.5).max(0.));
+                table = workspace::primary(ui, true, names[0]);
+                migrate = ui.button(names[1]).clicked();
+                open = ui.button(names[2]).clicked();
+            });
+            if table {
+                self.open_guide();
+            }
+            if migrate {
+                self.open_migration();
+            }
+            if open {
+                self.switch(false);
+            }
         } else {
-            let starter =
-                self.schema.tables.is_empty() && matches!(t.text.as_str(), TEMPLATE | TEMPLATE_DE);
             middle(
                 ui,
                 body.translate(vec2(0., -13.)),
-                if starter {
-                    self.lang
-                        .text("Your database is empty", "Die Datenbank ist leer")
-                } else {
-                    self.lang
-                        .text("Ready for your query", "Bereit für deine Abfrage")
-                },
+                self.lang
+                    .text("Ready for your query", "Bereit für deine Abfrage"),
                 bold(16.),
                 FG,
             );
             middle(
                 ui,
                 body.translate(vec2(0., 15.)),
-                if starter {
-                    self.lang.text(
-                        "Edit the example or run it with Ctrl+Enter to create your first table.",
-                        "Bearbeite die Vorlage oder erstelle mit Strg+Enter die erste Tabelle.",
-                    )
-                } else {
-                    self.lang
-                        .text("Press Ctrl+Enter to run", "Mit Strg+Enter ausführen")
-                },
+                self.lang
+                    .text("Press Ctrl+Enter to run", "Mit Strg+Enter ausführen"),
                 font(14.),
                 MUTED,
             );

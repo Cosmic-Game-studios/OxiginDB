@@ -17,6 +17,8 @@ Studio and Web embed the library independently. Paged allows multiple local proc
 
 ## Paged storage and snapshots
 
+[Read snapshots](../src/paged/read.rs) reuse a validated schema across queries. [Speculative writes](../src/paged/parallel.rs) separate work on a reader version from publication. See the [correctness arguments](Correctness.md), [parallel API](../PAGED.md#parallel-requests) and [import verifier](../src/migration/proof.rs).
+
 The [file backend](../src/paged/file.rs) reserves the first 4 KiB for version, cache configuration and a header checksum. It delegates page I/O, range locks and durable transactions to redb. The [catalog](../src/paged/mod.rs), ordered keys and typed row payloads share one transactional keyspace. Tree prefixes are never reused. [Key encoding](../src/paged/keys.rs) preserves signed integer and finite real ordering, normalizes signed zero and escapes embedded NULs in text. Row IDs break ties.
 
 The [Paged executor](../src/paged/select.rs) streams an ordered range or probes a limited set of candidate IDs before falling back to sequential reads. It materializes join results only as needed. Unindexed joins can require repeated scans. Aggregate states, result rows and top-k sorting have a working budget. [Column profiles](../src/analytics.rs) spill large exact distinct sets to temporary storage.

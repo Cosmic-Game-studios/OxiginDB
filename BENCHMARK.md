@@ -1,5 +1,7 @@
 # OxiginDB benchmarks
 
+For the latest Paged release, see [read and write latency at one, four and eight clients](benchmarks/contention/README.md). The report includes the raw results, per-request percentiles, commits and a separate shared snapshot test.
+
 See the [0.3.0 Classic comparison](benchmarks/engine/README.md), [Paged memory and restart tests](benchmarks/paged/README.md) and [SQLite microbenchmarks](benchmarks/sqlite/README.md). The original harness below uses Classic.
 
 The [benchmark](examples/benchmark.rs) measures the embedded Rust API on a file-backed database. It covers inserts, log replay, point lookups, secondary indexes and concurrent readers. Queries run in the same process as the database, with the working set in memory.

@@ -1,8 +1,8 @@
-//! One short-lived MySQL connection. No pooled reconnects, SQL script input,
-//! background work or maintenance retries.
+//! Keep reviewed imports separate from the opt-in MySQL maintenance path.
 
 #[cfg(test)]
 mod fixture;
+mod migration;
 
 use sqlx::{
     AssertSqlSafe, ConnectOptions, Row,
@@ -10,6 +10,7 @@ use sqlx::{
 };
 use std::{
     env,
+    io::{self, Write},
     net::IpAddr,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -30,7 +31,15 @@ Default: read-only metadata report with maintenance suggestions.
 
 Maintenance can cause locks, downtime, implicit commits, disk exhaustion,
 replication lag and changed query plans. Verify backups before applying.
-Use --version for the release or see MYSQL.md for details.";
+See MYSQL.md for maintenance details.
+
+OxiginBridge preview mysql|postgres|bundle [--json] [--out NEW_PLAN.json]
+OxiginBridge migrate mysql|postgres|bundle --plan REVIEWED_PLAN.json --out NEW.oxdb [--json]
+
+Set OXIGIN_MIGRATE_MYSQL_URL, OXIGIN_MIGRATE_POSTGRES_URL or OXIGIN_IMPORT_BUNDLE.
+Review the preview before migrating. Imports read the source and create a
+new Paged database. Existing output files are never replaced.
+Use --version for the release or see MIGRATION.md for import details.";
 const URL_ERROR: &str = "Set OXIGIN_MYSQL_URL to mysql://user:password@host:port/database. Percent-encode credentials and omit URL options.";
 const UNKNOWN: &str =
     "Maintenance outcome unknown. Check the server before retrying. No automatic retry.";
@@ -406,14 +415,14 @@ async fn run(opts: Options, url: &str) -> Result<()> {
     Ok(())
 }
 
-async fn start() -> Result<()> {
-    let args: Vec<String> = env::args_os()
-        .skip(1)
-        .map(|arg| {
-            arg.into_string()
-                .map_err(|_| "Arguments must be valid Unicode.")
-        })
-        .collect::<Result<_>>()?;
+#[tokio::main(flavor = "current_thread")]
+async fn maintenance(args: Vec<String>) -> Result<()> {
+    let opts = parse(args.into_iter())?;
+    let url = env::var("OXIGIN_MYSQL_URL").map_err(|_| URL_ERROR)?;
+    run(opts, &url).await
+}
+
+fn start(args: Vec<String>) -> std::result::Result<(), String> {
     if matches!(args.as_slice(),[a] if a=="--version" || a=="-V") {
         println!("OxiginBridge {}", oxigindb::RELEASE);
         return Ok(());
@@ -422,17 +431,34 @@ async fn start() -> Result<()> {
         println!("{HELP}");
         return Ok(());
     }
-    let opts = parse(args.into_iter())?;
-    let url = env::var("OXIGIN_MYSQL_URL").map_err(|_| URL_ERROR)?;
-    run(opts, &url).await
+    // The synchronous migration API owns its own runtime for remote sources.
+    if matches!(
+        args.first().map(String::as_str),
+        Some("preview" | "migrate")
+    ) {
+        return migration::run(&args);
+    }
+    maintenance(args).map_err(String::from)
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
-    match start().await {
+fn main() -> ExitCode {
+    let json = env::args_os().skip(1).any(|arg| arg == "--json");
+    let args = env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| "Arguments must be valid Unicode.".to_string())
+        })
+        .collect::<std::result::Result<_, _>>();
+    match args.and_then(start) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("OxiginBridge: {message}");
+            let mut err = io::stderr().lock();
+            if json {
+                let _ = writeln!(err, "{}", serde_json::json!({"error": message}));
+            } else {
+                let _ = writeln!(err, "OxiginBridge: {}", message.escape_debug());
+            }
             ExitCode::FAILURE
         }
     }

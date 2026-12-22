@@ -1,8 +1,48 @@
-# OxiginBridge for MySQL
+# OxiginBridge
 
-OxiginBridge inspects one existing MySQL database from the command line. **The default is a read-only report.** It checks the selected database and client encoding, then reads table and index metadata from `INFORMATION_SCHEMA`. It reads no application rows, imports no data into OxiginDB and schedules no background jobs.
+**The default is a read-only MySQL report.** Running OxiginBridge without a subcommand checks the selected database and client encoding, then reads table and index metadata from `INFORMATION_SCHEMA`. This report reads no application rows and schedules no background jobs.
 
-## Connect and inspect
+## Import a reviewed snapshot
+
+The `preview` and `migrate` subcommands use separate read-only source settings. They never run MySQL maintenance operations. See the [migration guide](MIGRATION.md) for type mappings, restrictions and verification.
+
+| Source argument | Process environment variable |
+|---|---|
+| `mysql` | `OXIGIN_MIGRATE_MYSQL_URL` |
+| `postgres` | `OXIGIN_MIGRATE_POSTGRES_URL` |
+| `bundle` | `OXIGIN_IMPORT_BUNDLE` pointing to an OxiginDB JSONL bundle |
+
+Use a private working directory and an account restricted to reading the intended source. Include a user, password, host, port and database in live source URLs. Omit options and fragments. The maintenance setting `OXIGIN_MYSQL_URL` does not select an import source. An [optional SQLite exporter](tools/README.md) creates bundles from a restricted set of offline databases.
+
+Remote imports require verified TLS using system trust. Local imports over literal loopback or `localhost` use plaintext. For PostgreSQL use a process without inherited `PGOPTIONS`, `PGSSLCERT`, `PGSSLKEY` or `PGSSLROOTCERT`. The bridge rejects those settings.
+
+In PowerShell 7, preview the proposed schema and save a new UTF-8 plan. Change the source argument and variable together for a different source.
+
+~~~powershell
+$env:OXIGIN_MIGRATE_MYSQL_URL = Read-Host 'Read-only MySQL URL' -MaskInput
+.\OxiginBridge.exe preview mysql --json --out reviewed-plan.json
+if ($LASTEXITCODE -ne 0) { throw 'Preview failed' }
+Get-Content -Raw -Encoding utf8 reviewed-plan.json | ConvertFrom-Json | ConvertTo-Json -Depth 20
+~~~
+
+Review the tables, column types, nullability, keys, indexes and warnings. Confirm the configured source again before starting the copy. A plan describes the source kind and schema. It contains neither connection details nor row data. Row values can change between preview and import.
+
+~~~powershell
+.\OxiginBridge.exe migrate mysql --plan reviewed-plan.json --out fresh.oxdb --json
+if ($LASTEXITCODE -ne 0) { throw 'Import failed. Check the error before retrying.' }
+.\oxigindb.exe info fresh.oxdb
+Remove-Item Env:OXIGIN_MIGRATE_MYSQL_URL
+~~~
+
+The import checks the current schema and warnings against the saved plan. A mismatch requires a new preview and review. It builds and verifies a new Paged database. Existing output paths are never replaced. Protect plan and database files and remove the source variable from the shell when finished, including after a failure.
+
+### Automation
+
+- `preview SOURCE [--out NEW_PLAN.json] [--json]` prints a plan with `source`, `tables` and `warnings`. The optional file contains the same plan. Prefer `--out` over shell redirection to preserve UTF-8 and avoid overwriting a file.
+- `migrate SOURCE --plan REVIEWED_PLAN.json --out NEW.oxdb [--json]` requires the full plan. It reports counts for `tables`, `rows` and secondary `indexes`.
+- With `--json`, success writes one compact JSON object to stdout. On failure check exit code 1 and read the `error` field of the JSON object on stderr. Check whether an output was published before retrying a failed command.
+
+## Connect and inspect MySQL for maintenance
 
 Use an account that can see the tables you need. Start with read-only privileges. Supply the connection URL through the process environment variable `OXIGIN_MYSQL_URL` only. Its format is `mysql://user:password@host:3306/database`. Percent-encode reserved characters in credentials, including `@`, `/`, `#` and `?`. Omit query parameters and fragments. The database name is required.
 

@@ -33,7 +33,7 @@ impl Database {
     }
 }
 
-fn point(filter: &Option<Expr>) -> Option<(&str, &Value)> {
+pub(crate) fn point(filter: &Option<Expr>) -> Option<(&str, &Value)> {
     match filter.as_ref()? {
         Expr::Compare(Operand::Column(col), Op::Eq, Operand::Literal(v))
         | Expr::Compare(Operand::Literal(v), Op::Eq, Operand::Column(col)) => Some((col, v)),
@@ -52,7 +52,7 @@ fn size(v: &Value) -> usize {
 
 // Bound the additional memory held in the follower queue. Multi-row DML,
 // reads mixed with writes and schema changes can still commit independently.
-fn eligible(batch: &[Statement]) -> bool {
+pub(crate) fn eligible(batch: &[Statement]) -> bool {
     if batch.len() > 16 {
         return false;
     }

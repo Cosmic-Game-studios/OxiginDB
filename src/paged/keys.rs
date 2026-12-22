@@ -162,6 +162,46 @@ pub(super) fn decode(mut bytes: &[u8], r: &Relation) -> Db<Row> {
 }
 
 impl Tx<'_> {
+    /// Validate the complete posting set in the same snapshot as the rows.
+    /// Every (value, id) key is canonical, and a tree cannot contain the same
+    /// key twice. Equal cardinality then rules out missing rows as well.
+    pub(crate) fn verify_index(
+        &self,
+        name: &str,
+        column: usize,
+        index_name: Option<&str>,
+    ) -> Db<()> {
+        let t = self.relation(name)?;
+        let index = t
+            .indexes
+            .iter()
+            .find(|i| i.name.as_deref() == index_name && i.col == column)
+            .ok_or("Missing or mismatched index definition.")?;
+        let mut count = 0;
+        let mut previous = Vec::new();
+        for item in self.data.range(&Bounds::rows(index.root))? {
+            let (k, v) = item.map_err(err)?;
+            let id = row_id(k.value())?;
+            let row = self.fetch(t, id)?;
+            let value = row.get(column).ok_or("Invalid column in disk index.")?;
+            if !v.value().is_empty() || k.value() != posting(index.root, value, id) {
+                return Err(format!("Index verification failed on '{name}'."));
+            }
+            if index.unique && *value != Value::Null {
+                let prefix = &k.value()[..k.value().len() - 8];
+                if previous == prefix {
+                    return Err(format!("Duplicate unique key on '{name}'."));
+                }
+                previous.clear();
+                previous.extend_from_slice(prefix);
+            }
+            count += 1;
+        }
+        if count != t.count {
+            return Err(format!("Index row count mismatch on '{name}'."));
+        }
+        Ok(())
+    }
     pub(crate) fn bounds(
         &self,
         name: &str,

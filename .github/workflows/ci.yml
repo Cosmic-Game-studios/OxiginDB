@@ -34,3 +34,41 @@ jobs:
       - run: cargo +stable test --locked --no-default-features --features web,mcp,mysql,pg
       - run: cargo +stable run --locked --no-default-features --example profile
       - run: cargo +stable run --locked --no-default-features --example catalog
+  migration:
+    name: Linux · Verified imports from MySQL 8.4 and PostgreSQL 17
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+          MYSQL_DATABASE: oxigin_fixture
+          MYSQL_USER: tester
+          MYSQL_PASSWORD: ci-test-only
+        ports:
+          - 127.0.0.1:3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval 5s --health-timeout 5s --health-retries 25
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: oxigin_fixture
+          POSTGRES_USER: tester
+          POSTGRES_PASSWORD: ci-test-only
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tester -d oxigin_fixture"
+          --health-interval 5s --health-timeout 5s --health-retries 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable test --locked --no-default-features --features mysql --test live_migration -- --ignored
+        env:
+          OXIGIN_CI_DISPOSABLE: oxigin-ci-fixture-only
+          OXIGIN_MIGRATE_MYSQL_URL: mysql://tester:ci-test-only@127.0.0.1:3306/oxigin_fixture
+          OXIGIN_MIGRATE_POSTGRES_URL: postgres://tester:ci-test-only@127.0.0.1:5432/oxigin_fixture

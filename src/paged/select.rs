@@ -247,7 +247,14 @@ impl<'a> Results<'a> {
     }
 }
 
-pub(crate) fn select(tx: &Tx<'_>, state: &State, q: &Select, explain: bool) -> Db<QueryResult> {
+pub(crate) fn select(
+    tx: &Tx<'_>,
+    state: &State,
+    q: &Select,
+    explain: bool,
+    positions: &[usize],
+    params: &[Value],
+) -> Db<QueryResult> {
     let source = |s: &Source| {
         state
             .tables
@@ -268,7 +275,15 @@ pub(crate) fn select(tx: &Tx<'_>, state: &State, q: &Select, explain: bool) -> D
         None
     };
     let layout = Layout { left, right };
-    let scan = Scan::bind(&layout, q.filter.as_ref(), Bindings::default())?;
+    let scan = Scan::bind(
+        &layout,
+        q.filter.as_ref(),
+        Bindings {
+            positions,
+            params,
+            ordinal: 0,
+        },
+    )?;
     let join = q
         .join
         .as_ref()

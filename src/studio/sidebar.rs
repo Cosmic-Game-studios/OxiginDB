@@ -166,7 +166,10 @@ impl Studio {
             } else {
                 self.lang.text("Open", "Öffnen")
             },
-            self.lang.text("Open database", "Datenbank öffnen"),
+            self.lang.text(
+                "Open database  ·  Ctrl+Shift+O",
+                "Datenbank öffnen  ·  Strg+Shift+O",
+            ),
         ) {
             self.switch(false);
         }
@@ -193,7 +196,7 @@ impl Studio {
             Icon::Plus,
             self.lang.text("New database", "Neue Datenbank"),
             self.lang
-                .text("Create an empty .oxdb file", "Leere .oxdb-Datei anlegen"),
+                .text("New database  ·  Ctrl+N", "Neue Datenbank  ·  Strg+N"),
         ) {
             self.switch(true);
         }
@@ -214,6 +217,21 @@ impl Studio {
         let w = r.width();
         let top = r.top();
         label(ui, 19., top + 28., "Explorer", bold(17.), FG);
+        let migrate = rect(w - 135., top + 13., 96., 30.);
+        ui.painter().rect_filled(migrate, 6., SOFT);
+        if tool(
+            ui,
+            migrate,
+            "migrate",
+            Icon::Download,
+            self.lang.text("Migrate", "Migration"),
+            self.lang.text(
+                "Migrate to a new file  ·  Ctrl+Shift+M",
+                "In neue Datei migrieren  ·  Strg+Shift+M",
+            ),
+        ) {
+            self.open_migration();
+        }
         if tool(
             ui,
             rect(w - 45., top + 13., 30., 30.),
@@ -221,18 +239,11 @@ impl Studio {
             Icon::Plus,
             "",
             self.lang.text(
-                "Draft SQL for a new table",
-                "Neue Tabelle als SQL entwerfen",
+                "Create a table  ·  Ctrl+Shift+T",
+                "Tabelle erstellen  ·  Strg+Shift+T",
             ),
         ) {
-            let name = self.lang.text("new_table", "neue_tabelle");
-            self.add_named(
-                "New table",
-                "Neue Tabelle",
-                &format!(
-                    "CREATE TABLE {name} (\n    id INTEGER PRIMARY KEY,\n    name TEXT NOT NULL\n);"
-                ),
-            );
+            self.open_guide();
         }
         search(
             ui,

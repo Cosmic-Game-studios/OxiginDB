@@ -62,6 +62,48 @@ fn main() -> Result<(), String> {
 
 Share one handle with `Arc<Database>` inside a service to reuse one page cache. Each independent open or process has its own cache. SQL batches are atomic. Use one request for a transaction, including any `BEGIN` and `COMMIT` statements.
 
+## Parallel requests
+
+Clone one `Arc<Database>` per worker. Independent SQL reads see a committed version acquired during each request. When several related queries must agree across threads, explicitly pin one view. It remains at the same version until dropped, even while other connections commit. A long-lived view delays page reclamation.
+
+```rust
+use oxigindb::{Database, Value};
+
+fn read_twice(db: &Database) -> Result<(), String> {
+    let count = db.prepare("SELECT COUNT(*) FROM invoices WHERE cents >= ?")?;
+    let view = db.read_snapshot()?;
+    let totals = view.execute("SELECT COUNT(*), SUM(cents) FROM invoices")?;
+    let large = view.query(&count, &[Value::Int(1000)])?;
+    println!("{:?} {:?}", totals.rows, large.rows);
+    Ok(())
+}
+```
+
+For remote clients on the same host, [POST /snapshot](API.md#read-several-results-from-one-snapshot) and [oxigindb_snapshot](MCP.md) return up to 16 results from one Paged view. Run a second request to refresh.
+
+**Normal writes.** A free writer slot goes straight to execution. Under contention, eligible callers prepare their own single-row changes concurrently. A leader collects up to 32 waiting requests on the same handle. It applies them in order inside one durable storage transaction, rechecking prior rows, schema and uniqueness. A stale change is evaluated again under the writer lock. If the combined attempt fails before commit and abort succeeds, independent retries isolate bad requests. Each successful write still has its own replication revision when replication is enabled. No artificial batching delay is added.
+
+**Avoid the writer queue.** Use `stage_write` if you want to decide what to do when another writer owns publication. The intent owns its row images and holds no database lock while idle.
+
+```rust
+use oxigindb::Database;
+
+fn offer(db: &Database) -> Result<(), String> {
+    let mut pending = db.stage_write("UPDATE invoices SET cents=1600 WHERE id=1")?;
+    match pending.try_commit()? {
+        Some(result) => println!("Changed {} row", result.affected),
+        None => println!("Busy. No change was submitted."),
+    }
+    Ok(())
+}
+```
+
+Only `Ok(None)` permits resubmitting the same intent later. Recheck the application state on a conflict. Do not retry an uncertain storage failure blindly. The API option `nowait: true` returns HTTP 409 for a busy slot and drops the intent. Use backoff rather than spinning. Preparing, reading pages and committing durably still take time.
+
+Staging covers one row per INSERT or an UPDATE or DELETE selecting one existing row by equality on a non-null primary or unique key. Limits include 64 KiB of estimated parsed input, 64 KiB per encoded row image, 1,024 columns, 1,024 indexes and 256 assignments. Standard execution also supports larger jobs, missing targets, schema changes and multi-statement transactions through the ordinary writer path.
+
+`Database::commit_stats()` reports logical transactions and physical storage commits on this handle since open. Counts exclude other handles and are individually sampled. Here `syncs` counts committed storage transactions. Actual system calls depend on the storage backend. See [measurements](benchmarks/contention/README.md) and [correctness arguments](docs/Correctness.md).
+
 ## Query and memory behavior
 
 - **Cache and memory.** The setting is a target for the storage page cache. Process memory also includes the schema, transaction bookkeeping, request strings, decoded rows, results, application state and allocator overhead. The operating system may cache files separately. See the [measured working sets and file sizes](benchmarks/paged/README.md).
@@ -77,6 +119,6 @@ The [recovery test](src/paged/mod.rs) ends a child process before it can commit 
 
 ## Sharing and replicas
 
-Independent local processes can read and write a Paged file. Read transactions keep their snapshot while later writes commit. Writers queue for one active write transaction per file. For remote nodes, use separate files and the [replication guide](REPLICATION.md). A primary can feed several read-only followers through explicit transfers. There is no distributed consensus, automatic failover or multi-primary write reconciliation.
+Independent local processes can read and write a Paged file. Read transactions keep their snapshot while later writes commit. Multiple writers prepare in parallel. One storage transaction publishes at a time per file. For remote nodes, use separate files and the [replication guide](REPLICATION.md). A primary can feed several read-only followers through explicit transfers. There is no distributed consensus, automatic failover or multi-primary write reconciliation.
 
 File access grants database access. Use operating system permissions, restrict the [PostgreSQL interface](POSTGRES.md) to trusted local clients and prefer read-only [API keys](API.md). Files and replication streams are unencrypted. See [security guidance](SECURITY.md) and [implementation details](docs/Architecture.md).

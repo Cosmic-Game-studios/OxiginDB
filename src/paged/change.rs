@@ -18,6 +18,7 @@ impl Tx<'_> {
         if undo.is_empty() {
             return Ok(result);
         }
+        self.catalog.compiled.take();
         match s {
             Statement::CreateTable { table, .. } => {
                 let t = &state.tables[table];
@@ -97,7 +98,7 @@ impl Tx<'_> {
         Ok(result)
     }
 
-    fn add_posting(&mut self, i: &Index, v: &Value, id: u64) -> Db<()> {
+    pub(super) fn add_posting(&mut self, i: &Index, v: &Value, id: u64) -> Db<()> {
         if i.unique
             && *v != Value::Null
             && self
@@ -125,30 +126,10 @@ impl Tx<'_> {
         let mut s = State::default();
         r.define(table, &mut s)?;
         let t = &s.tables[table];
-        let mapping = if columns.is_empty() {
-            (0..r.columns.len()).collect::<Vec<_>>()
-        } else {
-            t.mapping(columns.iter())?
-        };
-        for (i, col) in r.columns.iter().enumerate() {
-            if !col.nullable && !mapping.contains(&i) {
-                return Err(format!("Missing required column '{}'.", col.name));
-            }
-        }
+        let mapping = insert_columns(t, columns)?;
         let mut bytes = Vec::new();
         for (n, row) in rows.iter().enumerate() {
-            if row.len() != mapping.len() {
-                return Err(format!(
-                    "Row {} has {} values. Expected {}.",
-                    n + 1,
-                    row.len(),
-                    mapping.len()
-                ));
-            }
-            let mut values = vec![Value::Null; r.columns.len()];
-            for (&i, v) in mapping.iter().zip(row) {
-                values[i] = t.typed(i, v)?;
-            }
+            let values = typed_row(t, &mapping, row, n)?;
             let id = r.next;
             r.next = id.checked_add(1).ok_or("No more row IDs available.")?;
             for i in &r.indexes {
@@ -259,4 +240,32 @@ impl Tx<'_> {
             ..Default::default()
         })
     }
+}
+pub(super) fn insert_columns(t: &Table, columns: &[String]) -> Db<Vec<usize>> {
+    let mapping = if columns.is_empty() {
+        (0..t.columns.len()).collect::<Vec<_>>()
+    } else {
+        t.mapping(columns.iter())?
+    };
+    for (i, col) in t.columns.iter().enumerate() {
+        if !col.nullable && !mapping.contains(&i) {
+            return Err(format!("Missing required column '{}'.", col.name));
+        }
+    }
+    Ok(mapping)
+}
+pub(super) fn typed_row(t: &Table, mapping: &[usize], row: &Row, n: usize) -> Db<Row> {
+    if row.len() != mapping.len() {
+        return Err(format!(
+            "Row {} has {} values. Expected {}.",
+            n + 1,
+            row.len(),
+            mapping.len()
+        ));
+    }
+    let mut values = vec![Value::Null; t.columns.len()];
+    for (&i, v) in mapping.iter().zip(row) {
+        values[i] = t.typed(i, v)?;
+    }
+    Ok(values)
 }

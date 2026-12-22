@@ -30,13 +30,28 @@ pub fn storage_label(db: &Database) -> String {
 pub enum Selection {
     Open,
     CreateClassic,
-    CreatePaged,
+    CreatePaged(usize),
+}
+
+// An import must reserve its case-folded name throughout the copy, without
+// holding the catalog lock while waiting for the source or writing pages.
+enum Handle {
+    Open(Weak<Database>),
+    Copying(Weak<()>),
+}
+impl Handle {
+    fn live(&self) -> bool {
+        match self {
+            Self::Open(db) => db.strong_count() > 0,
+            Self::Copying(lease) => lease.strong_count() > 0,
+        }
+    }
 }
 
 pub struct Catalog {
     pub primary: String,
     folder: PathBuf,
-    active: Mutex<HashMap<String, Weak<Database>>>,
+    active: Mutex<HashMap<String, Handle>>,
 }
 
 fn validate(name: &str) -> Result<(), String> {
@@ -183,46 +198,92 @@ impl Catalog {
         Ok(names)
     }
 
-    pub fn select(&self, name: &str, selection: Selection) -> Result<Arc<Database>, String> {
-        validate(name)?;
-        let key = name.to_lowercase();
+    fn handles(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, Handle>>, String> {
         let mut handles = self
             .active
             .lock()
             .map_err(|_| "Database catalog unavailable.")?;
-        handles.retain(|_, db| db.strong_count() > 0);
+        handles.retain(|_, db| db.live());
+        Ok(handles)
+    }
+
+    fn available(&self, key: &str, handles: &HashMap<String, Handle>) -> Result<(), String> {
+        if key == self.primary.to_lowercase()
+            || occupied(&self.folder, key)?
+            || handles.contains_key(key)
+        {
+            return Err(
+                "That database already exists. Switch to it or choose another name.".into(),
+            );
+        }
+        if occupied(&self.folder.join(".trash"), key)? {
+            return Err(
+                "That name is reserved in Trash. Restore the database or choose another name."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn ensure_folder(&self) -> Result<(), String> {
+        if !folder_exists(&self.folder)? {
+            fs::create_dir(&self.folder)
+                .map_err(|e| format!("Cannot create the database directory ({e})."))?;
+        }
+        Ok(())
+    }
+
+    pub fn check_new(&self, name: &str) -> Result<(), String> {
+        validate(name)?;
+        let handles = self.handles()?;
+        self.available(&name.to_lowercase(), &handles)
+    }
+
+    pub fn import<T>(
+        &self,
+        name: &str,
+        copy: impl FnOnce(&Path) -> Result<T, String>,
+    ) -> Result<T, String> {
+        validate(name)?;
+        let key = name.to_lowercase();
+        let lease = Arc::new(());
+        {
+            let mut handles = self.handles()?;
+            self.available(&key, &handles)?;
+            self.ensure_folder()?;
+            handles.insert(key, Handle::Copying(Arc::downgrade(&lease)));
+        }
+        copy(&self.folder.join(format!("{name}.oxdb")))
+    }
+
+    pub fn select(&self, name: &str, selection: Selection) -> Result<Arc<Database>, String> {
+        validate(name)?;
+        let key = name.to_lowercase();
+        let mut handles = self.handles()?;
         if selection != Selection::Open {
-            if key == self.primary.to_lowercase()
-                || occupied(&self.folder, &key)?
-                || handles.contains_key(&key)
-            {
-                return Err(
-                    "That database already exists. Switch to it or choose another name.".into(),
-                );
-            }
-            if !folder_exists(&self.folder)? {
-                fs::create_dir(&self.folder)
-                    .map_err(|e| format!("Cannot create the database directory ({e})."))?;
-            }
-            if occupied(&self.folder.join(".trash"), &key)? {
-                return Err(
-                    "That name is reserved in Trash. Restore the database or choose another name."
-                        .into(),
-                );
-            }
+            self.available(&key, &handles)?;
+            self.ensure_folder()?;
         } else {
             require_name(&self.names()?, name, &key)?;
-            if let Some(db) = handles.get(&key).and_then(Weak::upgrade) {
-                return Ok(db);
+            match handles.get(&key) {
+                Some(Handle::Open(db)) => {
+                    if let Some(db) = db.upgrade() {
+                        return Ok(db);
+                    }
+                }
+                Some(Handle::Copying(_)) => {
+                    return Err("This database is still being imported.".into());
+                }
+                None => {}
             }
         }
         let path = self.folder.join(format!("{name}.oxdb"));
         let db = Arc::new(match selection {
             Selection::CreateClassic => Database::create(&path)?,
-            Selection::CreatePaged => Database::create_paged(&path, PAGED_CACHE_MIB * MIB)?,
+            Selection::CreatePaged(mib) => Database::create_paged(&path, mib * MIB)?,
             Selection::Open => Database::open_existing(&path)?,
         });
-        handles.insert(key, Arc::downgrade(&db));
+        handles.insert(key, Handle::Open(Arc::downgrade(&db)));
         Ok(db)
     }
 
@@ -234,11 +295,7 @@ impl Catalog {
         if key == self.primary.to_lowercase() {
             return Err("The startup database cannot be moved.".into());
         }
-        let mut handles = self
-            .active
-            .lock()
-            .map_err(|_| "Database catalog unavailable.")?;
-        handles.retain(|_, db| db.strong_count() > 0);
+        let handles = self.handles()?;
         if handles.contains_key(&key) {
             return Err("Database in use. Revoke its active API keys and switch all sessions to another database first.".into());
         }
@@ -325,6 +382,29 @@ mod tests {
     use Selection::{CreateClassic, CreatePaged, Open};
 
     #[test]
+    fn migration_lease_excludes_case_aliases_and_releases_after_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Catalog::new(&dir.path().join("Main.oxdb"));
+        assert!(c.check_new("MAIN").is_err());
+        assert!(c.check_new("../other").is_err());
+        c.check_new("Shop").unwrap();
+        assert!(!c.folder.exists());
+        let result: Result<(), String> = c.import("Shop", |path| {
+            assert!(!path.exists());
+            assert!(c.select("shop", CreateClassic).is_err());
+            assert!(c.check_new("SHOP").is_err());
+            assert!(c.recycle("Shop", false).is_err());
+            // Catalog access for another name remains possible during a copy.
+            drop(c.select("Other", CreateClassic).unwrap());
+            Err("copy failed".into())
+        });
+        assert!(result.is_err());
+        c.check_new("Shop").unwrap();
+        c.recycle("Other", false).unwrap();
+        assert!(c.check_new("OTHER").is_err());
+    }
+
+    #[test]
     fn case_aliases_must_be_unambiguous() {
         let names = vec![String::from("Café"), String::from("CAFÉ")];
         assert!(require_name(&names, "Café", "café").is_err());
@@ -334,7 +414,7 @@ mod tests {
 
     #[test]
     fn closed_database_roundtrips_with_its_name_reserved() {
-        for storage in [CreateClassic, CreatePaged] {
+        for storage in [CreateClassic, CreatePaged(PAGED_CACHE_MIB)] {
             roundtrip(storage);
         }
     }
@@ -351,7 +431,7 @@ mod tests {
         }
         assert!(!catalog.folder.exists());
         let db = catalog.select("Café", storage).unwrap();
-        assert_eq!(db.is_paged(), storage == CreatePaged);
+        assert_eq!(db.is_paged(), matches!(storage, CreatePaged(_)));
         db.execute("CREATE TABLE a(id INT PRIMARY KEY);INSERT INTO a VALUES (42)")
             .unwrap();
         let session = db.clone();
@@ -376,7 +456,7 @@ mod tests {
         let catalog = Catalog::new(&path);
         assert_eq!(catalog.trashed().unwrap(), ["Café"]);
         assert!(catalog.select("CAFÉ", CreateClassic).is_err());
-        assert!(catalog.select("CAFÉ", CreatePaged).is_err());
+        assert!(catalog.select("CAFÉ", CreatePaged(16)).is_err());
         assert!(catalog.select("Café", Open).is_err());
         let archived = catalog.folder.join(".trash/Café.oxdb");
         assert!(
@@ -394,7 +474,7 @@ mod tests {
             "Restore changed the file"
         );
         let restored = catalog.select("Café", Open).unwrap();
-        assert_eq!(restored.is_paged(), storage == CreatePaged);
+        assert_eq!(restored.is_paged(), matches!(storage, CreatePaged(_)));
         assert_eq!(restored.schema().unwrap().tables[0].rows, 1);
         assert_eq!(
             restored.execute("SELECT id FROM a").unwrap().rows,

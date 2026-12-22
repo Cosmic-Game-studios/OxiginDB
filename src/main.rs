@@ -389,7 +389,10 @@ fn complete(sql: &str) -> bool {
 }
 
 enum Target {
-    Local { db: Database, path: Option<String> },
+    Local {
+        db: Box<Database>,
+        path: Option<String>,
+    },
     Server(net::Client),
 }
 
@@ -476,7 +479,7 @@ impl Target {
             );
         }
         // Acquire the replacement first. On error the current database stays open.
-        *db = match command {
+        **db = match command {
             ".create" => Database::create(path)?,
             ".create-paged" => Database::create_paged(path, DEFAULT_CACHE)?,
             _ => Database::open_existing(path)?,
@@ -646,7 +649,7 @@ fn run(opts: Options) -> Result<(), String> {
         Target::Server(net::Client::new(opts.port)?)
     } else {
         Target::Local {
-            db: open()?,
+            db: Box::new(open()?),
             path: opts.path,
         }
     };
@@ -768,7 +771,7 @@ mod tests {
         let file = dir.path().join("my catalog.oxdb");
         let file = file.to_str().unwrap();
         let mut target = Target::Local {
-            db: Database::memory(),
+            db: Box::new(Database::memory()),
             path: None,
         };
         target
@@ -791,7 +794,7 @@ mod tests {
         let second = temp.path().join("other.oxdb");
         let second = second.to_str().unwrap();
         let mut target = Target::Local {
-            db: Database::memory(),
+            db: Box::new(Database::memory()),
             path: None,
         };
         assert!(target.switch(".open", second).is_err());
@@ -812,7 +815,7 @@ mod tests {
         let mem = Database::memory();
         mem.execute("CREATE TABLE scratch (id INT)").unwrap();
         let mut active = Target::Local {
-            db: mem,
+            db: Box::new(mem),
             path: None,
         };
         assert!(active.switch(".open", second).is_err());

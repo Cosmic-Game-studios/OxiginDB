@@ -39,11 +39,22 @@ For a second example, open **Revenue by city**. The query adds up paid and shipp
 
 ## Create your own database
 
-1. Select **New database** and choose **Paged** or **Classic v1**. Select **Choose file…** and enter a new name such as `shop.oxdb`. Studio creates an empty database. The **First table** example waits for you to run it.
-2. Edit the example or replace it with your own SQL. Highlight a statement to see the selected character count. **Copy SQL** copies the selection or the whole tab.
-3. Choose **Preview** to test your SQL and automatically roll back every change. Leave out explicit transaction commands. Preview reports success or errors and stays out of History.
-4. Choose **Run query** to apply the whole tab or **Run selected** to apply just the selection. Each run is one transaction. If a statement fails, OxiginDB rolls back the run. Studio shows the last result.
-5. Use **Backup** to save a compact database copy under a new name. **Ctrl+S** saves the SQL text. Switching databases clears tabs and history. Studio offers to save each edited script before switching databases, closing a tab or quitting. Cancel to keep working.
+![Choose your columns, primary key and required values in Studio](New-table.png)
+
+1. Select **New database** and keep **Paged** selected. Click **Choose file…** and enter a new name such as `shop.oxdb`.
+2. Select **Create table** in the empty results pane. Name the table `products` and keep the two suggested columns. The `id` primary key requires a unique whole number for each row.
+3. Choose **Add column**. Name it `available` and select **Yes / No**. Check **Required** if every row must supply a value.
+4. Choose **Create table**. Studio opens a preview of the empty table. To review the generated statement first, choose **Open as SQL** instead. This opens a draft without creating anything.
+
+Use the **+** beside **Explorer** to add another table. **Open** switches to an existing database. Studio offers to save edited scripts before switching databases, closing a tab or quitting. Cancel to keep working. Switching databases clears the previous tabs and query history.
+
+### Work with SQL
+
+The **First table** example in a new database waits for you to run it. Highlight a statement to see the selected character count. **Copy SQL** copies the selection or the whole tab.
+
+- **Preview** tests the SQL and rolls back every change. Leave out explicit transaction commands. Previews stay out of History.
+- **Run query** applies the tab. **Run selected** applies just the selection. Each run is one transaction. If a statement fails, OxiginDB rolls back the run. Studio shows the last result.
+- **Backup** saves a compact database copy under a new name. **Ctrl+S** saves the SQL text.
 
 > **Pre-Preview** · Use test data and keep independent backups. Future versions may change the file format. Only one process can open a Classic file at a time. If the status bar says **Temporary**, save a backup before closing Studio.
 
@@ -58,6 +69,23 @@ Use **Open** for an existing file. Studio detects its format automatically and s
 
 The page cache is only part of Studio’s memory use. Paged queries have a separate 16 MiB working budget for retained rows and groups. A query that exceeds this budget can fail. Select only the columns you need, filter on an indexed field and use `LIMIT 100` to restrict the rows returned. Filtering in the results pane happens after Studio receives the rows.
 
+## Migrate data into a new database
+
+![Select a configured source and preview the transfer](Migrate-Studio.png)
+
+Configure a source in the environment that launches Studio. Keep connection strings out of scripts, screenshots and SQL. Use a read-only account for live databases.
+
+| Source | Environment variable | Value |
+|---|---|---|
+| MySQL | `OXIGIN_MIGRATE_MYSQL_URL` | MySQL connection URL |
+| PostgreSQL | `OXIGIN_MIGRATE_POSTGRES_URL` | PostgreSQL connection URL |
+| Local bundle | `OXIGIN_IMPORT_BUNDLE` | Path to an OxiginDB import bundle |
+
+1. Choose **Migrate** in Explorer or **Migrate…** in **New database**. The copy icon copies only the variable name. **Configured** means Studio found the setting. Select **Preview migration** to check the source. Builds without the live connectors can still import bundles.
+2. Select each table to review its columns, primary key and indexes. Read the warnings and check that all listed tables belong in the new file.
+3. Check the approval box and select **Choose new file…**. Enter an unused `.oxdb` name. The import creates a separate Paged database and leaves the current workspace open. If the schema or warnings change, review a fresh preview.
+4. Check the report for the number of tables, rows and secondary indexes copied. Select **Open database** to inspect the new file or **Close** to return to the previous workspace.
+
 ## Remove or restore a database
 
 Switch to a different database and close any other apps using the file. Select the **trash icon** beside **Open**, choose the closed `.oxdb` file and confirm the full path. Studio checks the file and moves it to a unique folder inside **OxiginDB Trash** beside the original. This local folder is separate from the Windows Recycle Bin.
@@ -68,6 +96,10 @@ Choose **Yes** at the restore prompt to undo immediately. Later, move the file b
 
 | Action | Keys |
 |---|---|
+| New database | **Ctrl+N** |
+| Open an existing database | **Ctrl+Shift+O** |
+| Create a table without SQL | **Ctrl+Shift+T** |
+| Migrate data | **Ctrl+Shift+M** |
 | Run selection or tab | **Ctrl+Enter** or **F5** |
 | New query | **Ctrl+T** |
 | Query builder | **Ctrl+J** |

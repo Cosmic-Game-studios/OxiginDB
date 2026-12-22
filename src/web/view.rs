@@ -18,6 +18,11 @@ fn database_switcher(ws: &Workspace, db: &Database, admin: bool, token: &str) ->
     if !admin {
         return format!(r#"<div class="connection">{status}</div>"#);
     }
+    let manage = if ws.page == SQL {
+        r#"<button class="btn" form="sql" name="action" value="page:databases">Manage databases</button>"#
+    } else {
+        r#"<a class="btn" href="/?page=databases">Manage databases</a>"#
+    };
     let mut list = String::new();
     for db in &ws.db_names {
         if db == &ws.db_name {
@@ -46,7 +51,7 @@ fn database_switcher(ws: &Workspace, db: &Database, admin: bool, token: &str) ->
     <div class="db-options">{list}</div>
     <p>Switching closes your current query tabs and resets session history. Copy any SQL you want to keep first.</p>
     <button class="btn primary" popovertarget="db-new">{} New database</button>
-    <a class="btn" href="/?page=databases">Manage databases</a>
+    {manage}
 </div>
 <div popover id="db-new" class="db-modal">
     <div class="pal-title">{} New database<button class="icon-btn" aria-label="Close" popovertarget="db-new">{}</button></div>
@@ -56,12 +61,13 @@ fn database_switcher(ws: &Workspace, db: &Database, admin: bool, token: &str) ->
     <fieldset class="db-storage">
         <legend>Storage</legend>
         <label><input type="radio" name="storage" value="paged" checked required>
-            <span>Paged <em>Recommended</em><small>Reads data from disk on demand with a {PAGED_CACHE_MIB} MiB page cache. Queries can use additional memory.</small></span>
+            <span>Paged <em>Recommended</em><small>Reads from disk on demand. Queries can use additional memory.</small></span>
         </label>
         <label><input type="radio" name="storage" value="classic">
             <span>Classic v1<small>Loads the database into memory. Choose this format for compatibility with older versions.</small></span>
         </label>
     </fieldset>
+    <label class="db-cache">Page cache<select name="cache"><option value="4">4 MiB</option><option value="8">8 MiB</option><option selected value="{PAGED_CACHE_MIB}">{PAGED_CACHE_MIB} MiB · Default</option><option value="32">32 MiB</option><option value="64">64 MiB</option></select></label>
     <p>Creating a database closes your tabs in <strong>{name}</strong>. Copy any unsaved SQL first.</p>
     <div class="row"><button type="button" class="btn" popovertarget="db-new">Cancel</button><button type="submit" class="btn primary">Create database</button></div>
     </form>
@@ -125,6 +131,8 @@ pub(super) fn icon(id: &str) -> String {
             "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M9 9a3 3 0 1 1 5 2c-1 1-2 1-2 3M12 17v.2"
         }
         "plus" => "M5 12h14 M12 5v14",
+        "transfer" => "M3 7h17m-5-5 5 5-5 5M21 17H4m5 5-5-5 5-5",
+        "trash" => "M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15M10 10v7m4-7v7",
         "close" => "M6 6l12 12M6 18 18 6",
         "plan" => "M3 3h7v7H3z M14 14h7v7h-7z M6 10v7h8",
         "back" => "m14 6-6 6 6 6",
@@ -154,7 +162,7 @@ pub(super) fn form(token: &str, action: &str) -> String {
         hidden("action", action)
     )
 }
-fn button(
+pub(super) fn button(
     token: &str,
     action: &str,
     args: &[(&str, &str)],
@@ -344,7 +352,8 @@ pub fn render(ws: &Workspace, db: &Database, admin: bool, csrf: &str) -> String 
     }
     out.push_str(&match ws.page.as_str() {
         "designer" => designer::render(ws, db, &schema, csrf),
-        "agents" | "vectors" | "databases" => integrations::render(ws, db, admin, &token),
+        "databases" => databases::render(ws, db, &schema, admin, &token),
+        "agents" | "vectors" => integrations::render(ws, db, admin, &token),
         "analytics" => profile::render(ws, db, &schema, csrf),
         "documents" | "keys" => stores::render(ws, db, admin, csrf),
         "explorer" => explorer(ws, &schema, &token),
@@ -473,8 +482,8 @@ fn editor(ws: &Workspace, admin: bool, token: &str) -> String {
     }
     s.push_str(r#"</div></form><div id="editor-help" popover><div class="pal-title">Working with SQL<button class="icon-btn" popovertarget="editor-help" aria-label="Close">×</button></div><p>Run a read-only query with <kbd>Alt R</kbd>. Open a query tab with <kbd>Alt N</kbd> or the command menu with <kbd>Alt K</kbd>. Browser access keys vary by platform.</p><p>Expand a table to see its columns. Select a row number in Results to read full values. Press Enter in Filter rows to search.</p><p>Editor tabs remember filters and sorting. Reopen the last closed tab with the history icon. Save important queries separately before signing out or changing databases.</p></div>"#);
     if !sheet.executed {
-        if admin && sheet.name == "First table" {
-            s.push_str(r#"<div class="panel blank"><h2>Create your first table</h2><p>Review the sample SQL above. Choose <strong>Write controls → Apply changes</strong> to run it, or import your own data.</p><a class="btn import-link" href="/?page=import">Import CSV</a></div>"#);
+        if admin && sheet.name == "First table" && ws.table.is_empty() {
+            s.push_str(r#"<div class="panel blank"><h2>Create your first table</h2><p>Design columns visually or review the example above and use <strong>Write controls → Apply changes</strong>.</p><button form="sql" name="action" value="page:databases" class="btn primary import-link">Design a table</button> <button form="sql" name="action" value="page:import" class="btn import-link">Import CSV</button></div>"#);
         } else {
             s.push_str(r#"<div class="panel blank"><h2>Ready to run</h2><p>Use Run query for a read-only result. Keep an unfinished query with Save draft.</p></div>"#);
         }
@@ -870,7 +879,7 @@ fn explorer(ws: &Workspace, s: &Schema, t: &str) -> String {
         }
         out.push_str("</tbody></table></div>");
     } else {
-        out.push_str(r#"<p class="blank">Import your first table or use CREATE TABLE in the SQL editor.</p>"#);
+        out.push_str(r#"<p class="blank">No tables yet. <a class="btn" href="/?page=databases">Go to Databases</a></p>"#);
     }
     out.push_str("</div></section>");
     out

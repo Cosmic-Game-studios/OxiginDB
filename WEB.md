@@ -1,4 +1,4 @@
-# OxiginDB Web · v0.3.0 · Pre-Preview
+# OxiginDB Web · v0.4.0 · Pre-Preview
 
 Open the Windows executable to run a database and its browser interface on the same computer. Leave the console open while you work. Press **Ctrl+C** in that console to stop the server.
 
@@ -44,11 +44,13 @@ Choose **Visual editor**. On the sample database, select columns from **orders**
 
 ## Create and switch databases
 
+![Tables, connected database, storage and local files](docs/Databases.png)
+
 1. Sign in as Admin. Copy any SQL you want to keep. Switching databases resets the open query tabs and session history.
 2. Click **New database** in the top bar. Enter a name such as `my_shop` without the extension.
-3. Choose a storage mode. **Paged** is selected by default. It reads pages from disk on demand and saves a 16 MiB page cache setting in the file. **Classic v1** uses the original file format and loads all rows into memory when opened.
+3. Choose a storage mode. **Paged** is selected by default. It reads pages from disk on demand. Set the page cache to 4, 8, 16, 32 or 64 MiB. The file remembers your choice, with 16 MiB as the default. **Classic v1** uses the original file format and loads all rows into memory when opened.
 4. Select **Create database**. OxiginDB creates a new, empty file and switches your session to it. An existing database is never overwritten. The sidebar and **Databases** page show the current mode and, for Paged, the configured cache size.
-5. Use **Import CSV** or review the first table example in the editor. Choose **Write controls → Apply changes** to run that example. The example stays unexecuted until you choose to apply it.
+5. In **Databases**, use **Create your first table** to build a table visually or **Import CSV** to load records into a new table. The SQL editor still offers a separate example.
 6. Click the current database name in the sidebar to switch back. Admins can reopen these databases after a server restart. Viewers remain on the startup database.
 
 The page cache is one part of memory use. Query results, sorts, joins, analytics, imports and browser sessions can require additional memory. A row limit bounds the output of a query. Some operations still read more rows to compute that output.
@@ -57,7 +59,34 @@ The page cache is one part of memory use. Query results, sorts, joins, analytics
 
 The default server keeps new databases in `Daten\Web.oxdb.databases\` beside the default file. With `--db PATH` the folder is `PATH.databases`. For example, `--db team.oxdb` keeps `my_shop` in `team.oxdb.databases\my_shop.oxdb`. Stop the server or switch every session away from a managed database before opening its file in Studio or the CLI. Keep this folder together with the startup file when moving your workspace.
 
-From the Rust source directory, run the web application and its tests with these commands.
+### Build your first table
+
+[Open the phone layout](docs/Mobile-Web.png)
+
+1. Open **Databases**. In an empty database, the form opens automatically for Admins. Otherwise click **Create table**.
+2. Name the table `projects`. Keep `id` as the integer primary key and `name` as a text column. Check **Required** if every row must have a name. Supply a unique key when inserting each row.
+3. Choose **Add more columns** to add up to three further fields. For example, enter `active` and choose **True / false**. Leave unused rows blank. Names begin with a letter, allow up to 48 ASCII letters, digits or underscores and are saved in lowercase.
+4. Choose **Create table**, then **Schema** to inspect the result. **Visual editor** helps build a query. **Connect a coding agent** opens the key setup page for the active database.
+
+The form creates an empty table with one integer or text primary key. Use **Import CSV** for a separate, populated table or the SQL editor for larger schemas. The Databases overview counts user tables and rows. File size includes internal storage.
+
+### Migrate from a bundle, MySQL or PostgreSQL
+
+![Review the target schema before approving import](docs/Migrate-Web.png)
+
+Web Admins can copy all tables from a configured source into a **new Paged database**. Keep the Web instance and its Admin token private. Anyone signed in as Admin can read configured sources through a migration.
+
+1. In a private terminal, configure the source in the Web process environment before launch. Use `OXIGIN_IMPORT_BUNDLE` for the path to a typed OxiginDB bundle, `OXIGIN_MIGRATE_MYSQL_URL` for MySQL or `OXIGIN_MIGRATE_POSTGRES_URL` for PostgreSQL. Use a read-only account. Keep connection strings, paths and secrets out of the browser and agent prompts. Both live connectors require the `mysql` build feature.
+2. Open **Databases → Migrate database**. Select the configured source and choose an unused database name without an extension. **Configured** means the variable is present. Select **Preview migration** to read the source.
+3. Click **Refresh status** while the background worker runs. Review every proposed table, column type, primary key, index and warning. **Discard preview** returns to setup without creating a database.
+4. Check the approval box and select **Approve and import**. Web reads a fresh snapshot and rechecks the reviewed schema and warnings. Rows may have changed since preview. A change to the plan requires another review. The verified file uses an 8 MiB page cache.
+5. Keep the server running. Check **Databases → Check migration** or **Migration report** for verified table, row and secondary index counts. The active database stays open until you choose to switch. An existing file or reserved Trash name blocks the import.
+
+Each session can have one preview or copy in progress. Two migration workers are available across the server. Web rejects previews over 256 KiB or 4,096 combined tables, columns, indexes and warnings. A partial preview cannot be approved. Closing the page does not cancel an approved import.
+
+## Run from source
+
+From the Rust source directory, run the web application and its tests with these commands. Add the `mysql` feature alongside `web` for live migrations.
 
 ~~~powershell
 cargo run --release --locked --no-default-features --features web --bin OxiginWeb -- --no-open

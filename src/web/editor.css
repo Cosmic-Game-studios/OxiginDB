@@ -98,6 +98,6 @@ aside .connection i {margin-left:2px;margin-right:6px}
     .actions .btn.play {padding:0 9px}
     .tools .switch {padding:0 5px}
     .pages .btn {padding:0 5px;gap:1px}
-    .footnote .fill {display:none}
+    .footnote .fill {min-width:6px}
 }
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important}}

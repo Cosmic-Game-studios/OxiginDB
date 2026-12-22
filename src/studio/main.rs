@@ -4,7 +4,9 @@ mod builder;
 mod chart;
 mod complete;
 mod editor;
+mod guide;
 mod highlight;
+mod migrate;
 mod results;
 mod sidebar;
 mod storage;
@@ -12,6 +14,7 @@ mod style;
 #[cfg(test)]
 mod tests;
 mod trash;
+mod workspace;
 use eframe::egui::*;
 use oxigindb::{Database, QueryResult, RELEASE, Schema, SqlBatch, Statement, Value};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
@@ -73,7 +76,9 @@ fn window_title() -> String {
 fn main() {
     let size = [1320., 850.];
     #[cfg(feature = "screenshot")]
-    let size = if std::env::var("OXIGIN_VIEW").as_deref() == Ok("small") {
+    let size = if std::env::var("OXIGIN_VIEW")
+        .is_ok_and(|view| view == "small" || view.starts_with("small-"))
+    {
         [880., 590.]
     } else {
         size
@@ -283,6 +288,9 @@ struct Studio {
     help: bool,
     builder: Option<builder::Builder>,
     new_storage: Option<Storage>,
+    guide: Option<guide::Guide>,
+    migration: Option<migrate::Wizard>,
+    opening: Option<workspace::Job<workspace::Opened>>,
     focus: bool,
     notice: Option<(String, Instant)>,
 }
@@ -327,6 +335,9 @@ impl Studio {
             help: false,
             builder: None,
             new_storage: None,
+            guide: None,
+            migration: None,
+            opening: None,
             focus: false,
             notice: None,
         };
@@ -338,6 +349,8 @@ impl Studio {
             Ok("help") => s.help = true,
             Ok("builder") => s.builder_example(),
             Ok("storage") => s.new_storage = Some(Storage::default()),
+            Ok("first" | "small-first") => s.open_guide(),
+            Ok("migrate" | "small-migrate") => s.open_migration(),
             _ => {}
         }
         s
@@ -596,34 +609,7 @@ impl Studio {
             None => dlg.pick_file(),
         };
         let Some(path) = choice else { return false };
-        if !self.resolve_all() {
-            return false;
-        }
-        if let Err(error) = self.switch_to(path, create) {
-            show_err(&error);
-            return false;
-        }
-        true
-    }
-    fn switch_to(&mut self, path: PathBuf, create: Option<Storage>) -> Result<(), String> {
-        let db = match create {
-            Some(format) => format.create(&path)?,
-            None => Database::open_existing(&path)?,
-        };
-        // Do not change the active document until the new database is ready.
-        self.schema = db.schema()?;
-        self.db = Arc::new(db);
-        self.sample = create.is_none() && path == sample_path();
-        self.path = Some(path);
-        self.notice = None;
-        self.start_tabs();
-        if create.is_some() {
-            self.notify(
-                self.lang
-                    .text("Empty database created", "Leere Datenbank erstellt"),
-            );
-        }
-        Ok(())
+        self.begin_open(path, create)
     }
     fn load_sql(&mut self) {
         if let Some(p) = FileDialog::new().add_filter("SQL", &["sql"]).pick_file() {
@@ -679,7 +665,24 @@ impl Studio {
         false
     }
     fn shortcuts(&mut self, ctx: &Context) {
+        let shift = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, k));
+        if shift(Key::T) {
+            self.open_guide();
+            return;
+        }
+        if shift(Key::M) {
+            self.open_migration();
+            return;
+        }
+        if shift(Key::O) {
+            self.switch(false);
+            return;
+        }
         let ctrl = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
+        if ctrl(Key::N) {
+            self.switch(true);
+            return;
+        }
         if ctrl(Key::J) {
             self.open_builder();
             return;
@@ -795,17 +798,28 @@ impl Studio {
     fn show(&mut self, ctx: &Context) {
         self.poll(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.pending.is_some() {
+            if self.pending.is_some() || self.busy() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.notify(self.lang.text(
-                    "Wait for the query to finish.",
-                    "Bitte das Ende der Abfrage abwarten.",
+                    "Wait for the current operation to finish.",
+                    "Bitte das Ende des Vorgangs abwarten.",
                 ));
-            } else if !self.resolve_all() {
+            } else if self
+                .guide
+                .as_ref()
+                .is_some_and(|g| !g.can_discard(self.lang))
+                || !self.resolve_all()
+            {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             }
         }
-        if !self.help && self.builder.is_none() && self.new_storage.is_none() {
+        if !self.help
+            && self.builder.is_none()
+            && self.new_storage.is_none()
+            && self.guide.is_none()
+            && self.migration.is_none()
+            && self.opening.is_none()
+        {
             self.shortcuts(ctx);
         }
         CentralPanel::default()
@@ -863,7 +877,13 @@ impl Studio {
                 );
                 self.status(ui, w, h);
             });
-        if self.help {
+        if self.opening.is_some() {
+            self.opening_modal(ctx);
+        } else if self.guide.is_some() {
+            self.guide_modal(ctx);
+        } else if self.migration.is_some() {
+            self.migration_modal(ctx);
+        } else if self.help {
             self.help_modal(ctx);
         } else if self.builder.is_some() {
             self.builder_modal(ctx);

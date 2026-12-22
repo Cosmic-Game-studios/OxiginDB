@@ -95,6 +95,7 @@ impl Tx<'_> {
         self.data
             .put(&entry(seq, 0), &self.recorded.to_be_bytes())?;
         self.catalog.peer.as_mut().unwrap().revision = seq;
+        self.recorded = 0;
         Ok(())
     }
     fn history(&self, first: u64, last: u64, mut emit: impl FnMut(&[u8]) -> Db<()>) -> Db<()> {

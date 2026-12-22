@@ -3,6 +3,8 @@ use oxigindb::{Database, QueryResult, Schema, Statement, Value};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
+#[path = "databases.rs"]
+mod databases;
 #[path = "demo.rs"]
 mod demo;
 #[path = "designer.rs"]
@@ -16,6 +18,8 @@ mod stores;
 #[cfg(test)]
 #[path = "workspace_tests.rs"]
 mod tests;
+#[path = "transfer.rs"]
+mod transfer;
 #[path = "view.rs"]
 mod view;
 pub use demo::seed;
@@ -31,7 +35,9 @@ pub const CSS: &str = concat!(
     "\n",
     include_str!("designer.css"),
     "\n",
-    include_str!("integrations.css")
+    include_str!("integrations.css"),
+    "\n",
+    include_str!("databases.css")
 );
 pub const JS: &str = "";
 pub enum Reply {
@@ -161,6 +167,8 @@ struct Entry {
     ok: bool,
 }
 pub struct Workspace {
+    transfer: transfer::Transfer,
+    home: databases::Home,
     tools: integrations::Tools,
     designer: designer::Designer,
     db_name: String,
@@ -186,6 +194,8 @@ pub struct Workspace {
 impl Workspace {
     pub fn new() -> Self {
         Self {
+            transfer: Default::default(),
+            home: Default::default(),
             designer: Default::default(),
             tools: Default::default(),
             db_name: "Main".into(),
@@ -215,7 +225,10 @@ impl Workspace {
     }
     pub fn reset_for_database(&mut self, name: &str, create: bool) {
         let dark = self.dark;
+        // Imports always target a fresh file, independent of the current handle.
+        let transfer = std::mem::take(&mut self.transfer);
         *self = Self::new();
+        self.transfer = transfer;
         self.dark = dark;
         self.note = Some(if create {
             format!("Created {name}. Your database is empty.")
@@ -231,7 +244,7 @@ impl Workspace {
         self.table = name.to_string();
         self.profile = None;
     }
-    fn init(&mut self, db: &Database) {
+    fn init(&mut self, db: &Database, admin: bool) {
         self.initialized = true;
         if let Ok(schema) = db.schema() {
             if let Some(first) = schema
@@ -265,6 +278,9 @@ impl Workspace {
                 ];
                 let _ = self.tabs[1].run(db, false, "run");
             } else if schema.tables.is_empty() {
+                if admin && self.page == SQL {
+                    self.page = "databases".into();
+                }
                 self.tabs[0] = Sheet::new(
                     "First table",
                     "CREATE TABLE projects (id INT PRIMARY KEY, name TEXT NOT NULL);\nINSERT INTO projects VALUES (1, 'OxiginDB');\nSELECT * FROM projects;",
@@ -272,9 +288,11 @@ impl Workspace {
                 return;
             }
         }
+        let requested_page = self.page.clone();
         if let Err(e) = self.run(db, false, "run") {
             self.issue = Some(e);
         }
+        self.page = requested_page;
     }
     fn grid(&self) -> &Grid {
         &self.tabs[self.current].grid
@@ -343,13 +361,23 @@ impl Workspace {
         let num = |name| param(name).parse::<usize>().unwrap_or(0);
         if matches!(
             action,
-            "put_doc" | "delete_doc" | "set_key" | "delete_key" | "purge" | "import"
+            "put_doc"
+                | "delete_doc"
+                | "set_key"
+                | "delete_key"
+                | "purge"
+                | "import"
+                | "create_table"
         ) && !admin
         {
             return Err("This action requires an Admin session.".into());
         }
         match action {
-            "page" if PAGES.contains(&arg) => self.page = arg.into(),
+            "page" if PAGES.contains(&arg) => {
+                self.page = arg.into();
+                self.home.section = databases::Section::Overview;
+            }
+            "create_table" => self.create_table(db, f)?,
             a if a.starts_with("design_") => designer::action(self, db, f)?,
             a if a.starts_with("vector_") => integrations::action(self, db, admin, f)?,
             "theme" => self.dark = !self.dark,
@@ -610,7 +638,7 @@ impl Workspace {
         post: bool,
     ) -> Reply {
         if !self.initialized {
-            self.init(db);
+            self.init(db, admin);
         }
         if post {
             self.issue = None;
@@ -632,6 +660,11 @@ impl Workspace {
         }
         if PAGES.contains(&field(fields, "page")) {
             self.page = field(fields, "page").into();
+            self.home.section = match (admin, field(fields, "flow")) {
+                (true, "table") => databases::Section::Builder,
+                (true, "migrate") => databases::Section::Migration,
+                _ => databases::Section::Overview,
+            };
             self.issue = None;
             self.note = None;
         }

@@ -4,19 +4,20 @@
 use crate::{engine::Table, *};
 use redb::{ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    fs::File,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, OnceLock};
+use std::{collections::BTreeMap, fs::File};
 mod change;
+mod parallel;
+pub use parallel::WriteIntent;
 mod copy;
 mod file;
 mod keys;
+mod read;
 mod replication;
 pub(crate) use file::{detect, open, validate_locked};
 pub(crate) use keys::Bounds;
 use keys::*;
+pub use read::ReadSnapshot;
 type Db<T> = Result<T, String>;
 fn err(e: impl std::fmt::Display) -> String {
     format!("Paged storage: {e}")
@@ -28,11 +29,15 @@ pub(crate) struct Disk {
     db: redb::Database,
     metadata: File,
     cache: usize,
-    commits: AtomicU64,
+    writers: parallel::Writers,
+    catalogs: read::CatalogCache,
+    readers: read::Readers,
 }
 
 #[derive(Default, Serialize, Deserialize, Clone)]
 struct Catalog {
+    #[serde(skip)]
+    compiled: OnceLock<Db<Arc<State>>>,
     #[serde(default)]
     peer: Option<replication::Peer>,
     last: u64,
@@ -157,19 +162,10 @@ impl Map<'_> {
 }
 pub(crate) struct Tx<'a> {
     data: Map<'a>,
-    catalog: Catalog,
+    catalog: read::CatalogRef,
     recorded: u32,
 }
 impl Disk {
-    pub(crate) fn stats(&self) -> CommitStats {
-        let n = self.commits.load(Ordering::Relaxed);
-        CommitStats {
-            transactions: n,
-            syncs: n,
-            grouped_syncs: 0,
-            largest_group: usize::from(n != 0),
-        }
-    }
     pub(crate) fn schema(&self) -> Db<Schema> {
         self.read(|t| {
             Ok(Schema {
@@ -195,9 +191,7 @@ impl Disk {
         })
     }
     pub(crate) fn read<T>(&self, f: impl FnOnce(&mut Tx<'_>) -> Db<T>) -> Db<T> {
-        let r = self.db.begin_read().map_err(err)?;
-        let mut tx = Tx::new(Map::Reader(r.open_table(DATA).map_err(err)?))?;
-        f(&mut tx)
+        f(&mut self.acquire()?)
     }
     pub(crate) fn write<T>(&self, f: impl FnOnce(&mut Tx<'_>) -> Db<T>) -> Db<T> {
         self.transaction(|tx| {
@@ -209,15 +203,8 @@ impl Disk {
     }
     fn transaction<T>(&self, f: impl FnOnce(&mut Tx<'_>) -> Db<T>) -> Db<T> {
         let w = self.db.begin_write().map_err(err)?;
-        let result = {
-            let mut tx = Tx::new(Map::Writer(w.open_table(DATA).map_err(err)?))?;
-            let result = f(&mut tx)?;
-            tx.data
-                .put(CATALOG, &serde_json::to_vec(&tx.catalog).map_err(err)?)?;
-            result
-        };
-        w.commit().map_err(err)?;
-        self.commits.fetch_add(1, Ordering::Relaxed);
+        let result = Self::apply(&w, f)?;
+        self.complete(w, 1)?;
         Ok(result)
     }
     pub(crate) fn run(&self, batch: &[Statement], rollback: bool) -> Db<QueryResult> {
@@ -231,7 +218,17 @@ impl Disk {
             });
         }
         if batch.iter().all(is_read) {
-            self.read(|t| t.execute(batch))
+            self.shared(|tx| {
+                let mut out = QueryResult::default();
+                for stmt in batch {
+                    out = tx.read_result(stmt)?;
+                }
+                Ok(out)
+            })
+        } else if let [stmt] = batch
+            && commit::eligible(batch)
+        {
+            self.submit(stmt)
         } else {
             self.write(|t| t.execute(batch))
         }
@@ -248,7 +245,7 @@ impl<'a> Tx<'a> {
         .map_err(err)?;
         Ok(Self {
             data,
-            catalog,
+            catalog: read::CatalogRef(Arc::new(catalog)),
             recorded: 0,
         })
     }
@@ -283,20 +280,7 @@ impl<'a> Tx<'a> {
         let mut result = QueryResult::default();
         for stmt in batch {
             result = match stmt {
-                Statement::Select(q) | Statement::Explain(q) => query::disk::select(
-                    self,
-                    &self.layout()?,
-                    q,
-                    matches!(stmt, Statement::Explain(_)),
-                )?,
-                Statement::ShowTables => {
-                    let mut r = read(&self.layout()?, stmt)?;
-                    for (row, t) in r.rows.iter_mut().zip(self.catalog.tables.values()) {
-                        row[1] = Value::Int(t.count as i64);
-                    }
-                    r
-                }
-                Statement::Describe(_) => read(&self.layout()?, stmt)?,
+                stmt if is_read(stmt) => self.read_result(stmt)?,
                 Statement::Insert {
                     table,
                     columns,

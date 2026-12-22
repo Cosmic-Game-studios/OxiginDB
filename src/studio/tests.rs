@@ -89,6 +89,25 @@ struct Harness {
     ctx: Context,
 }
 impl Harness {
+    fn click_label(&mut self, label: &str) {
+        self.frame(vec![]);
+        let (_, area) = self
+            .labels_at(1320., 850.)
+            .into_iter()
+            .rev()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("Missing {label}"));
+        self.click(area.center().x, area.center().y);
+    }
+
+    fn wait_job(&mut self) {
+        let start = Instant::now();
+        while self.app.busy() {
+            assert!(start.elapsed() < Duration::from_secs(8));
+            self.frame(vec![]);
+            std::thread::yield_now();
+        }
+    }
     fn new() -> Self {
         let ctx = Context::default();
         configure(&ctx);
@@ -167,6 +186,79 @@ impl Harness {
     }
     fn tab(&self) -> &Tab {
         &self.app.tabs[self.app.active]
+    }
+}
+
+#[test]
+fn create_first_table_without_sql_preserves_the_edited_script() {
+    let temp = tempfile::tempdir().unwrap();
+    for lang in [Lang::En, Lang::De] {
+        let mut h = Harness::new();
+        h.app.set_language(lang);
+        let path = temp.path().join(format!("{lang:?}.oxdb"));
+        assert!(h.app.begin_open(path.clone(), Some(Storage::Paged)));
+        h.wait_job();
+        assert_eq!(h.app.path.as_ref(), Some(&path));
+        h.app.tabs[0].text = "SELECT 42".to_owned();
+        h.app.tabs[0].dirty = true;
+        let create = lang.text("Create table", "Tabelle erstellen");
+        h.click_label(create);
+        assert!(h.app.guide.is_some());
+        for (w, height) in [(880., 590.), (1320., 850.)] {
+            h.labels_at(w, height);
+            let labels = h.labels_at(w, height);
+            for name in [
+                lang.text("Primary key", "Primärschlüssel"),
+                lang.text("Open as SQL", "Als SQL öffnen"),
+                create,
+            ] {
+                let area = labels
+                    .iter()
+                    .rev()
+                    .find(|(t, _)| t == name)
+                    .unwrap_or_else(|| panic!("Missing {name}"))
+                    .1;
+                assert!(
+                    rect(0., 0., w, height).contains_rect(area),
+                    "{name} outside the window at {area:?}"
+                );
+            }
+        }
+        h.click_label(create);
+        h.wait_job();
+        assert!(h.app.guide.is_none());
+        h.wait();
+        assert_eq!(h.app.tabs[0].text, "SELECT 42");
+        assert!(h.app.tabs[0].dirty);
+        assert_eq!(h.app.schema.tables.len(), 1);
+        let t = &h.app.schema.tables[0];
+        assert_eq!(t.name, lang.text("projects", "projekte"));
+        assert!(t.columns[0].primary && !t.columns[0].nullable);
+        assert_eq!(t.rows, 0);
+        assert_eq!(h.tab().title, t.name);
+    }
+}
+
+#[test]
+fn shortcuts_and_new_dialog_reach_the_guided_actions() {
+    let mut h = Harness::new();
+    for lang in [Lang::En, Lang::De] {
+        h.app.set_language(lang);
+        let keys = Modifiers::COMMAND | Modifiers::SHIFT;
+        h.key(keys, Key::T);
+        assert!(h.app.guide.is_some());
+        h.click_label(lang.text("Open as SQL", "Als SQL öffnen"));
+        assert!(h.tab().dirty && h.tab().text.starts_with("CREATE TABLE"));
+        assert!(h.tab().result.is_none());
+        h.key(keys, Key::M);
+        assert!(h.app.migration.is_some());
+        h.key(Modifiers::NONE, Key::Escape);
+        assert!(h.app.migration.is_none());
+        h.key(Modifiers::COMMAND, Key::N);
+        h.click_label(lang.text("Migrate…", "Migrieren…"));
+        assert!(h.app.migration.is_some() && h.app.new_storage.is_none());
+        h.click_label(lang.text("Cancel", "Abbrechen"));
+        assert!(h.app.migration.is_none());
     }
 }
 

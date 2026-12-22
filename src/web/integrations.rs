@@ -9,7 +9,7 @@ pub(super) struct Tools {
     origin: String,
     pub(super) reveal: Option<String>,
     keys: Vec<Summary>,
-    trash: Vec<String>,
+    pub(super) trash: Vec<String>,
     collection: String,
     embedding: String,
     k: usize,
@@ -18,6 +18,7 @@ pub(super) struct Tools {
 }
 impl Workspace {
     pub fn managed(&mut self, action: &str, result: Result<Option<String>, String>) {
+        self.home.section = super::databases::Section::Overview;
         self.page = if action.starts_with("api_") {
             "agents"
         } else {
@@ -142,7 +143,6 @@ pub(super) fn action(
 pub(super) fn render(ws: &Workspace, db: &Database, admin: bool, token: &str) -> String {
     let content = match ws.page.as_str() {
         "vectors" => vectors(ws, db, admin, token),
-        "databases" => Ok(databases(ws, db, admin, token)),
         _ => agents(ws, db, admin, token),
     }
     .unwrap_or_else(|e| format!(r#"<p class="error">{}</p>"#, h(&e)));
@@ -199,13 +199,14 @@ fn agents(ws: &Workspace, db: &Database, admin: bool, token: &str) -> Result<Str
         let _ = write!(
             info,
             r#"<section class="panel"><div class="ix-title">{}<h2>Connect an agent</h2></div>
-        <p>Start <code>OxiginMCP</code> as a stdio server in your coding agent. Pass the key in its environment.</p>
+        <ol class="db-agent-steps"><li>Create a <strong>read-only key</strong> for <strong>{}</strong> and save it privately.</li><li>Register <code>OxiginMCP</code> as a stdio server in your agent. Store the key in the server environment.</li><li>Ask the agent to list the tables and describe the schema before writing queries.</li></ol>
         <pre>OXIGIN_API_KEY=&lt;your key&gt;
 OXIGIN_API_PORT={}</pre>
         <p>Tools start in read-only mode. To allow changes, use a write key and set <code>OXIGIN_MCP_WRITE=1</code>.</p>
         <details open><summary>REST API</summary><pre>GET {}/api/v1/status
 Authorization: Bearer &lt;your key&gt;</pre><p>See API.md and docs/openapi.json for the full contract.</p></details></section>"#,
             icon("agents"),
+            h(&ws.db_name),
             state
                 .origin
                 .rsplit_once(':')
@@ -253,78 +254,6 @@ fn indexing_panel(db: &Database) -> Result<String, String> {
         <p>Frequently used filters can get a temporary index. Writes clear it automatically.</p>{rows}</section>"#,
         icon("analytics")
     ))
-}
-
-fn databases(ws: &Workspace, db: &Database, admin: bool, token: &str) -> String {
-    let mut live = String::new();
-    let mut trash = String::new();
-    for (i, name) in ws.db_names.iter().enumerate() {
-        let active = *name == ws.db_name;
-        let _ = write!(
-            live,
-            r#"<div class="ix-item"><div><b>{} {}</b><small>{}</small>"#,
-            icon("database"),
-            h(name),
-            if i == 0 {
-                "Startup database"
-            } else {
-                "Managed database"
-            }
-        );
-        if active {
-            let _ = write!(
-                live,
-                r#"<small>{}</small></div><span class="ix-pill">Connected</span>"#,
-                crate::catalog::storage_label(db)
-            );
-        } else {
-            live.push_str("</div>");
-        }
-        if !active && admin {
-            let _ = write!(
-                live,
-                r#"{}{}<button class="btn">Open</button></form>"#,
-                form(token, "database_open"),
-                hidden("database", name)
-            );
-            if i > 0 {
-                let _ = write!(
-                    live,
-                    r#"<button class="btn ix-danger" popovertarget="trash-{i}">Delete</button>
-                <div popover class="db-modal" id="trash-{i}"><h2>Move {} to Trash?</h2><p>The database stays on disk until you remove it manually. Restore it from Databases.</p>
-                {}{}<label>Type <strong>{}</strong> to confirm<input name="confirm" required autocomplete="off"></label>
-                <div class="ix-inline"><button type="button" class="btn" popovertarget="trash-{i}">Cancel</button><button class="btn ix-danger">Move to Trash</button></div></form></div>"#,
-                    h(name),
-                    form(token, "database_trash"),
-                    hidden("database", name),
-                    h(name)
-                );
-            }
-        }
-        live.push_str("</div>");
-    }
-    for name in &ws.tools.trash {
-        let _ = write!(
-            trash,
-            r#"<div class="ix-item"><b>{}</b>{}{}<button class="btn">Restore</button></form></div>"#,
-            h(name),
-            form(token, "database_restore"),
-            hidden("database", name)
-        );
-    }
-    if !admin {
-        return format!(
-            r#"<section class="panel"><h2>Current database</h2>{live}<p>Only administrators can manage databases.</p></section>"#
-        );
-    }
-    if trash.is_empty() {
-        trash.push_str("<p>Trash is empty.</p>")
-    }
-    format!(
-        r#"<div class="ix-grid"><section class="panel"><div class="ix-title"><h2>Local databases</h2><button class="btn primary" popovertarget="db-new">{} New database</button></div><p>Opening a database closes your current SQL tabs. Copy any unsaved SQL first.</p>{live}</section>
-    <section class="panel"><h2>Trash</h2><p>To delete a managed database, revoke its keys and switch all sessions to another database. The startup database is protected.</p>{trash}</section></div>"#,
-        icon("plus")
-    )
 }
 
 fn vectors(ws: &Workspace, db: &Database, admin: bool, token: &str) -> Result<String, String> {

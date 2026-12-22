@@ -2,7 +2,7 @@
 
 [OxiginWeb](WEB.md) serves SQL, schema inspection, index statistics and vector search at **`http://127.0.0.1:7433/api/v1`**. Keep the Web process running while your application uses the database. If you started Web with `--port`, substitute that port throughout.
 
-The [OpenAPI 3.1 specification](docs/openapi.json) describes all nine operations, their JSON schemas and errors. For a coding agent, see the [OxiginMCP setup guide](MCP.md).
+The [OpenAPI 3.1 specification](docs/openapi.json) describes all ten operations, their JSON schemas and errors. For a coding agent, see the [OxiginMCP setup guide](MCP.md).
 
 ## Make a read-only request
 
@@ -44,6 +44,7 @@ Append these paths to the base URL. Omit query strings and GET bodies. POST requ
 | `GET /schema` | Read | Tables, row counts, columns, declared indexes and database file size in bytes |
 | `GET /optimization` | Read | Active [automatic indexes](OPTIMIZE.md), their row counts at construction and query hits. Paged databases use disk indexes and return an empty list. |
 | `POST /query` | Read | Last read result as `columns`, `rows`, `total`, `total_capped`, `truncated` and `plan` |
+| `POST /snapshot` | Read | 1–16 query results in one consistent Paged view |
 | `POST /execute` | Write | Final statement's `affected` count and `plan` |
 | `GET /vectors` | Read | Collection names, dimensions and record counts |
 | `POST /vectors/search` | Read | Ranked hits with `id`, `score`, `text` and `metadata` |
@@ -71,7 +72,19 @@ Web limits each `SELECT` in a batch to 1,001 result rows, including in mixed bat
 
 Use a stable, unique sort order and advance `OFFSET` by the number of rows received. Each request reads its own database state, so concurrent changes can shift page boundaries.
 
+### Read several results from one snapshot
+
+Send this body to `POST /snapshot` on a Paged database. It returns one entry in `results` per query, in request order. Each entry has the same fields as a `/query` response. Both queries below see the same version, even if another user commits in between.
+
+```json
+{"queries":[{"sql":"SELECT COUNT(*) FROM orders"},{"sql":"SELECT * FROM orders ORDER BY id DESC","limit":10}]}
+```
+
+Include 1–16 read-only query objects with up to 128 KiB of SQL combined. A request that fails returns an error without partial results. The entire response must fit in 1 MiB. The server releases the view at the end of the request.
+
 ### Commit a change
+
+On Paged, `{"sql":"INSERT INTO api_notes VALUES (2,'Check inventory')","nowait":true}` tries the writer slot once. A **409** means the slot was busy and this request made no changes. Back off before submitting a fresh request. Successful writes still wait for durable storage. The [staging limits](PAGED.md#parallel-requests) apply. Omit `nowait` for standard execution and automatic grouping. Check the database before retrying ambiguous failures.
 
 Send the following body to `POST /execute` only in a scratch database. It creates a table and inserts one record. The two statements share a transaction. The response reports the final statement's affected row count.
 

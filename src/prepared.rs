@@ -55,9 +55,7 @@ impl Prepared {
         self.positions.len()
     }
 
-    /// Execute with a fresh set of typed parameter values. Text parameters
-    /// are data throughout execution and never pass through the SQL lexer.
-    pub fn execute(&self, db: &Database, params: &[Value]) -> Result<QueryResult, String> {
+    pub(crate) fn validate(&self, params: &[Value]) -> Result<(), String> {
         if params.len() != self.parameter_count() {
             return Err(format!(
                 "Expected {} parameters, received {}.",
@@ -65,18 +63,31 @@ impl Prepared {
                 params.len()
             ));
         }
-        if params.is_empty() {
-            return db.execute_parsed(std::slice::from_ref(&self.statement));
-        }
         for (i, value) in params.iter().enumerate() {
             if matches!(value, Value::Real(x) if !x.is_finite()) {
                 return Err(format!("Parameter {} must be a finite number.", i + 1));
             }
         }
 
-        if !db.is_paged()
-            && let Statement::Select(query) | Statement::Explain(query) = &self.statement
-        {
+        Ok(())
+    }
+
+    /// Execute with a fresh set of typed parameter values. Text parameters
+    /// are data throughout execution and never pass through the SQL lexer.
+    pub fn execute(&self, db: &Database, params: &[Value]) -> Result<QueryResult, String> {
+        self.validate(params)?;
+        if params.is_empty() {
+            return db.execute_parsed(std::slice::from_ref(&self.statement));
+        }
+        if let Statement::Select(query) | Statement::Explain(query) = &self.statement {
+            if let Some(disk) = &db.disk {
+                return disk.prepared(
+                    query,
+                    matches!(self.statement, Statement::Explain(_)),
+                    &self.positions,
+                    params,
+                );
+            }
             let inner = db.inner.read().map_err(|_| crate::LOCK_ERR)?;
             return crate::query::select_bound(
                 &inner.state,

@@ -89,6 +89,7 @@ struct Server {
     bootstrap: Mutex<Option<(Instant, String)>>,
     sessions: Mutex<Sessions>,
     slots: Arc<Semaphore>,
+    transfer_slots: Arc<Semaphore>,
 }
 
 type App = Arc<Server>;
@@ -118,6 +119,7 @@ impl Server {
             bootstrap: Mutex::new(auto_login.map(|s| (Instant::now(), s))),
             sessions: Mutex::new(HashMap::new()),
             slots: Arc::new(Semaphore::new(8)),
+            transfer_slots: Arc::new(Semaphore::new(2)),
         }))
     }
 
@@ -420,6 +422,16 @@ async fn handle(
                     .into_response()));
             }
             match fields.get("action").map(String::as_str) {
+                Some("create_table") if !session.admin => {
+                    return Some(Err(StatusCode::FORBIDDEN.into_response()));
+                }
+                Some("migration_preview" | "migration_apply" | "migration_reset") => {
+                    if !session.admin {
+                        return Some(Err(StatusCode::FORBIDDEN.into_response()));
+                    }
+                    state.workspace.migration_request(&app, &fields);
+                    return Some(Ok(Reply::Redirect));
+                }
                 Some("logout") => {
                     app.sessions
                         .lock()
@@ -459,7 +471,18 @@ async fn handle(
                     let name = fields.get("database").map_or("", String::as_str);
                     let selection = match (action, fields.get("storage").map(String::as_str)) {
                         ("database_open", _) => Selection::Open,
-                        (_, Some("paged")) => Selection::CreatePaged,
+                        (_, Some("paged")) => {
+                            let cache = fields
+                                .get("cache")
+                                .map_or(Some(catalog::PAGED_CACHE_MIB), |v| v.parse().ok());
+                            let Some(mib @ (4 | 8 | 16 | 32 | 64)) = cache else {
+                                state.workspace.report_error(
+                                    "Choose a page cache of 4, 8, 16, 32 or 64 MiB.".into(),
+                                );
+                                return Some(Ok(Reply::Redirect));
+                            };
+                            Selection::CreatePaged(mib)
+                        }
                         // Pre-existing forms did not send a storage choice.
                         (_, None | Some("classic")) => Selection::CreateClassic,
                         _ => {
@@ -733,6 +756,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paged_snapshot_and_nonwaiting_write_respect_key_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.oxdb");
+        let db = Arc::new(Database::create_paged(&path, 1 << 20).unwrap());
+        db.execute("CREATE TABLE t(id INT PRIMARY KEY);INSERT INTO t VALUES(1),(2)")
+            .unwrap();
+        let app = start_with_path(&path).await;
+        let reader = app.keys.issue("shared", &db, "read").unwrap();
+        let writer = app.keys.issue("shared", &db, "write").unwrap();
+        let insert = Some(r#"{"sql":"INSERT INTO t VALUES (3)","nowait":true}"#);
+        assert_eq!(api_http(&app, "execute", &reader, insert, "").await.0, 403);
+        assert_eq!(
+            api_http(&app, "execute", &writer, insert, "").await.1["affected"],
+            1
+        );
+        assert_eq!(api_http(&app, "execute", &writer, insert, "").await.0, 422);
+        let all = Some(
+            r#"{"queries":[{"sql":"SELECT COUNT(*) FROM t"},{"sql":"SELECT * FROM t ORDER BY id","limit":1}]}"#,
+        );
+        let (status, response) = api_http(&app, "snapshot", &reader, all, "").await;
+        assert_eq!(status, 200, "{response}");
+        let results = &response["results"];
+        assert_eq!(results[0]["rows"], serde_json::json!([[3]]));
+        assert_eq!(results[1]["rows"], serde_json::json!([[1]]));
+        assert_eq!(results[1]["truncated"], true);
+        for bad in [
+            r#"{"queries":[]}"#,
+            r#"{"queries":[{"sql":"SELECT * FROM t"},{"sql":"DELETE FROM t"}]}"#,
+            r#"{"queries":[{"sql":"SELECT * FROM t","limit":1001}]}"#,
+        ] {
+            assert_eq!(
+                api_http(&app, "snapshot", &writer, Some(bad), "").await.0,
+                422
+            );
+        }
+        let huge = serde_json::json!({"queries":vec![serde_json::json!({"sql":"SHOW TABLES"});17]})
+            .to_string();
+        assert_eq!(
+            api_http(&app, "snapshot", &reader, Some(&huge), "").await.0,
+            422
+        );
+        assert_eq!(db.schema().unwrap().tables[0].rows, 3);
+    }
+
+    #[tokio::test]
     async fn rest_scopes_apply_to_the_entire_batch_and_vectors() {
         let app = start().await;
         let reader = app.keys.issue("memory", &app.db, "read").unwrap();
@@ -910,6 +978,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migration_requires_a_reviewed_server_plan_and_explicit_approval() {
+        // Use a child test process so fixture settings never change the parent
+        // or other tests. No inherited source is contacted.
+        const FIXTURE: &str = r#"{"version":1,"tables":[{"name":"people","columns":[{"name":"id","ty":"Int","nullable":false,"primary":true},{"name":"<tag>","ty":"Text","nullable":true,"primary":false}],"indexes":[["by_tag","<tag>",false]]}]}
+{"table":"people","rows":[[{"Int":1},{"Text":"fixture data"}],[{"Int":2},"Null"]]}
+{"end":true,"counts":[2]}"#;
+        const CHILD: &str = "OXIGIN_WEB_MIGRATION_TEST";
+        if env::var(CHILD).as_deref() != Ok("isolated") {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("test-only.jsonl"), FIXTURE).unwrap();
+            let output = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::migration_requires_a_reviewed_server_plan_and_explicit_approval",
+                    "--nocapture",
+                ])
+                .current_dir(dir.path())
+                .env(CHILD, "isolated")
+                .env("OXIGIN_IMPORT_BUNDLE", "test-only.jsonl")
+                .env_remove("OXIGIN_MIGRATE_MYSQL_URL")
+                .env_remove("OXIGIN_MIGRATE_POSTGRES_URL")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        }
+        assert_eq!(env::var("OXIGIN_IMPORT_BUNDLE").unwrap(), "test-only.jsonl");
+        assert_eq!(std::fs::read_to_string("test-only.jsonl").unwrap(), FIXTURE);
+        let dir = tempfile::tempdir().unwrap();
+        let app = start_with_path(&dir.path().join("Main.oxdb")).await;
+        let boot = send(&app, "/bootstrap/once", "", None).await;
+        let a = cookie(&boot);
+        let csrf = session(&app, a).state.lock().unwrap().csrf.clone();
+        let post = |action: &str| format!("csrf={csrf}&action={action}");
+        let page = send(&app, "/?page=databases&flow=migrate", a, None).await;
+        assert!(page.contains("Preview migration") && !page.contains("test-only.jsonl"));
+        let preview = "migration_preview&source=bundle&database=People";
+        assert!(
+            send(&app, "/", a, Some(preview))
+                .await
+                .starts_with("HTTP/1.1 403")
+        );
+        send(&app, "/", a, Some(&post(&format!("{preview}&path=other")))).await;
+        assert!(
+            send(&app, "/", a, None)
+                .await
+                .contains("Unexpected migration fields")
+        );
+        send(&app, "/", a, Some(&post(preview))).await;
+        async fn until(app: &Server, a: &str, needle: &str) -> String {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let page = send(app, "/", a, None).await;
+                    if page.contains(needle) {
+                        return page;
+                    }
+                    assert!(!page.contains("role=\"alert\""), "{page}");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+        let review = until(&app, a, "Approve and import").await;
+        assert!(review.contains("Create people") && review.contains("&lt;tag&gt;"));
+        assert!(!review.contains("<tag>") && !review.contains("fixture data"));
+        let ticket = review
+            .split_once(r#"name="ticket" value=""#)
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        let approve = format!("migration_apply&ticket={ticket}&approve=copy");
+        for bad in [
+            "migration_apply&ticket=old&approve=copy".into(),
+            format!("migration_apply&ticket={ticket}"),
+            format!("{approve}&database=Main"),
+        ] {
+            send(&app, "/", a, Some(&post(&bad))).await;
+            assert!(
+                send(&app, "/", a, None)
+                    .await
+                    .contains("Approve and import")
+            );
+            assert!(app.catalog.names().unwrap().is_empty());
+        }
+        // A replaced source schema invalidates the plan even with the right token.
+        std::fs::write("test-only.jsonl", FIXTURE.replace("people", "other")).unwrap();
+        send(&app, "/", a, Some(&post(&approve))).await;
+        until(&app, a, "changed. Review").await;
+        assert!(app.catalog.names().unwrap().is_empty());
+        std::fs::write("test-only.jsonl", FIXTURE).unwrap();
+        send(&app, "/", a, Some(&post(preview))).await;
+        let review = until(&app, a, "Approve and import").await;
+        let second = review
+            .split_once(r#"name="ticket" value=""#)
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap();
+        assert_ne!(ticket, second);
+        let apply = post(&format!("migration_apply&ticket={second}&approve=copy"));
+        send(&app, "/", a, Some(&apply)).await;
+        let result = until(&app, a, "Verified and saved People").await;
+        assert!(result.contains("2 rows"));
+        assert_eq!(session(&app, a).state.lock().unwrap().name, "Main");
+        send(&app, "/", a, Some(&apply)).await;
+        assert!(
+            send(&app, "/", a, None)
+                .await
+                .contains("no longer available")
+        );
+        let db = app.catalog.select("People", Selection::Open).unwrap();
+        assert!(db.is_paged());
+        assert_eq!(db.schema().unwrap().tables[0].rows, 2);
+        assert!(app.catalog.check_new("PEOPLE").is_err());
+    }
+
+    #[tokio::test]
     async fn database_creation_is_persistent_session_scoped_and_admin_only() {
         let dir = tempfile::tempdir().unwrap();
         let app = start_with_path(&dir.path().join("Main.oxdb")).await;
@@ -933,6 +1126,10 @@ mod tests {
             "database_open",
             "database_trash",
             "database_restore",
+            "migration_preview",
+            "migration_apply",
+            "migration_reset",
+            "create_table",
             "api_issue",
             "api_revoke",
         ] {
@@ -957,6 +1154,16 @@ mod tests {
                 .contains("Choose Paged or Classic")
         );
         assert_eq!(before, csrf(a));
+        let invalid_cache = format!(
+            "csrf={before}&action=database_create&database=Example&storage=paged&cache=1024"
+        );
+        send(&app, "/", a, Some(&invalid_cache)).await;
+        assert!(app.catalog.names().unwrap().is_empty());
+        assert!(
+            send(&app, "/", a, None)
+                .await
+                .contains("Choose a page cache")
+        );
         let body = format!("csrf={before}&action=database_create&database=Example&storage=paged");
         assert!(
             send(&app, "/", a, Some(&body))
@@ -1022,6 +1229,16 @@ mod tests {
         let old_format = send(&app, "/", a, None).await;
         assert!(old_format.contains("Created Legacy"));
         assert!(old_format.contains("Connected · Classic v1"));
+        let custom = format!(
+            "csrf={}&action=database_create&database=Small&storage=paged&cache=4",
+            csrf(a)
+        );
+        send(&app, "/", a, Some(&custom)).await;
+        assert!(
+            send(&app, "/", a, None)
+                .await
+                .contains("Connected · Paged · 4 MiB cache")
+        );
         app.sessions.lock().unwrap().clear();
     }
 

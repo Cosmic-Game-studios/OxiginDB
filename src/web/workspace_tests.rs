@@ -52,6 +52,67 @@ impl<'a> Session<'a> {
 }
 
 #[test]
+fn visual_builder_escapes_drafts_validates_types_and_preserves_editor() {
+    let db = Database::memory();
+    let mut admin = Session::new(&db, true);
+    let start = admin.html("");
+    assert!(start.contains("Create your first table") && start.contains("Migrate database"));
+    admin
+        .post("draft", &[("sql", "SELECT my_draft FROM examples")])
+        .unwrap();
+    let mut fields = [
+        ("table_name", "My_Projects"),
+        ("pk_name", "sku"),
+        ("pk_type", "TEXT"),
+        ("column1", "Title"),
+        ("type1", "TEXT"),
+        ("required1", "on"),
+        ("column2", "cost"),
+        ("type2", "REAL"),
+        ("column3", "enabled"),
+        ("type3", "BOOLEAN"),
+    ];
+    let mut viewer = Session::new(&db, false);
+    assert!(!viewer.html("databases").contains("Create your first table"));
+    assert!(viewer.post("create_table", &fields).is_err());
+    for (i, bad) in [
+        (0, "__oxigin_admin"),
+        (0, "<input>"),
+        (1, "x); DROP TABLE z"),
+        (2, "REAL"),
+        (3, "SKU"),
+        (4, "INT); DROP TABLE t"),
+    ] {
+        let old = fields[i].1;
+        fields[i].1 = bad;
+        assert!(admin.post("create_table", &fields).is_err(), "{bad}");
+        let page = admin.html("");
+        assert!(page.contains(r#"value="cost""#));
+        if bad == "<input>" {
+            assert!(page.contains("&lt;input&gt;"));
+        }
+        fields[i].1 = old;
+    }
+    assert!(db.schema().unwrap().tables.is_empty());
+    admin.post("create_table", &fields).unwrap();
+    assert_eq!(admin.state.tabs[0].sql, "SELECT my_draft FROM examples");
+    let schema = db.schema().unwrap();
+    let table = &schema.tables[0];
+    assert_eq!(table.name, "my_projects");
+    assert!(table.columns[0].primary);
+    assert!(!table.columns[1].nullable);
+    assert!(table.columns[2].nullable);
+    db.execute("INSERT INTO my_projects VALUES ('A','One',12.5,TRUE)")
+        .unwrap();
+    assert!(
+        db.execute("INSERT INTO my_projects VALUES ('A','Two',NULL,NULL)")
+            .is_err()
+    );
+    assert!(admin.post("create_table", &fields).is_err());
+    assert_eq!(db.schema().unwrap().tables[0].rows, 1);
+}
+
+#[test]
 fn paged_file_shows_its_own_cache_without_running_demo_analytics_on_open() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("shop.oxdb");

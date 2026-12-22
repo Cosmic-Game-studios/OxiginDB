@@ -3,6 +3,9 @@
 use oxigindb::SqlBatch;
 use serde_json::{Value, json};
 
+const SQL_BYTES: usize = 128 * 1024;
+const SNAPSHOT_QUERIES: usize = 16;
+
 pub struct Tool {
     pub name: &'static str,
     pub path: &'static str,
@@ -21,6 +24,15 @@ pub const STATUS: Tool = Tool {
     optional: &[],
 };
 
+const QUERY: Tool = Tool {
+    name: "oxigindb_query",
+    path: "query",
+    write: false,
+    description: "Run read-only OxiginDB SQL. Use SELECT, EXPLAIN SELECT, SHOW TABLES or DESCRIBE. Use ORDER BY with LIMIT and OFFSET for stable pages.",
+    required: &["sql"],
+    optional: &["limit"],
+};
+
 const TOOLS: &[Tool] = &[
     STATUS,
     Tool {
@@ -31,13 +43,14 @@ const TOOLS: &[Tool] = &[
         required: &[],
         optional: &[],
     },
+    QUERY,
     Tool {
-        name: "oxigindb_query",
-        path: "query",
+        name: "oxigindb_snapshot",
+        path: "snapshot",
         write: false,
-        description: "Run read-only OxiginDB SQL. Use SELECT, EXPLAIN SELECT, SHOW TABLES or DESCRIBE. Use ORDER BY with LIMIT and OFFSET for stable pages.",
-        required: &["sql"],
-        optional: &["limit"],
+        description: "Run 1 to 16 read-only queries against one committed view of a Paged database. Results match the input order. Use at most 128 KiB of SQL in total.",
+        required: &["queries"],
+        optional: &[],
     },
     Tool {
         name: "oxigindb_list_vectors",
@@ -69,7 +82,7 @@ const TOOLS: &[Tool] = &[
         write: true,
         description: "Commit SQL changes to the current database. Can overwrite data or drop tables. Confirm the exact SQL with the user first.",
         required: &["sql"],
-        optional: &[],
+        optional: &["nowait"],
     },
     Tool {
         name: "oxigindb_upsert_vector",
@@ -100,6 +113,12 @@ fn field_schema(key: &str) -> Value {
         }
         "limit" => {
             json!({"type":"integer","minimum":1,"maximum":1000,"description":"Maximum number of result rows to return. Start with 20."})
+        }
+        "queries" => {
+            json!({"type":"array","minItems":1,"maxItems":SNAPSHOT_QUERIES,"items":QUERY.input_schema()})
+        }
+        "nowait" => {
+            json!({"type":"boolean","default":false,"description":"Paged only when true. Stage one small single-row INSERT or an UPDATE or DELETE matching one unique key by equality. A busy writer returns HTTP 409 without applying the change. A successful commit still waits for durable storage."})
         }
         "collection" => {
             json!({"type":"string","minLength":1,"description":"Vector collection name, for example project_notes."})
@@ -145,6 +164,9 @@ impl Tool {
             "query" => {
                 json!({"columns":{"type":"array","items":text},"rows":{"type":"array","items":{"type":"array"}},"total":integer,"total_capped":boolean,"truncated":boolean,"plan":text})
             }
+            "snapshot" => {
+                json!({"results":{"type":"array","minItems":1,"maxItems":SNAPSHOT_QUERIES,"items":QUERY.output_schema()}})
+            }
             "vectors" => {
                 json!({"collections":objects(json!({"name":text,"dimensions":integer,"count":integer}))})
             }
@@ -164,15 +186,19 @@ impl Tool {
         self.required.is_empty() && self.optional.is_empty()
     }
 
-    pub fn spec(&self, modern: bool) -> Value {
+    fn input_schema(&self) -> Value {
         let mut properties = json!({});
         for &name in self.required.iter().chain(self.optional) {
             properties[name] = field_schema(name);
         }
+        json!({"type":"object","properties":properties,"required":self.required,"additionalProperties":false})
+    }
+
+    pub fn spec(&self, modern: bool) -> Value {
         let mut spec = json!({
             "name":self.name,
             "description":self.description,
-            "inputSchema":{"type":"object","properties":properties,"required":self.required,"additionalProperties":false},
+            "inputSchema":self.input_schema(),
             "annotations":{
                 "readOnlyHint":!self.write, "destructiveHint":self.write,
                 "idempotentHint":self.path!="execute", "openWorldHint":false
@@ -203,7 +229,7 @@ impl Tool {
             match key {
                 "sql" => {
                     let sql = value.as_str().ok_or("SQL must be a string.")?;
-                    if sql.len() > 128 * 1024 {
+                    if sql.len() > SQL_BYTES {
                         return Err("SQL exceeds 128 KiB. Split it into smaller requests.".into());
                     }
                     let batch = SqlBatch::parse(sql)?;
@@ -213,6 +239,28 @@ impl Tool {
                 }
                 "limit" if !value.as_u64().is_some_and(|n| (1..=1000).contains(&n)) => {
                     return Err("limit must be an integer from 1 to 1000.".into());
+                }
+                "queries" => {
+                    let queries = value
+                        .as_array()
+                        .filter(|items| (1..=SNAPSHOT_QUERIES).contains(&items.len()))
+                        .ok_or("Supply 1 to 16 read-only queries.")?;
+                    let mut remaining = SQL_BYTES;
+                    for (i, query) in queries.iter().enumerate() {
+                        if let Some(sql) = query.get("sql").and_then(Value::as_str) {
+                            remaining = remaining
+                                .checked_sub(sql.len())
+                                .ok_or("Combined snapshot SQL exceeds 128 KiB.")?;
+                        }
+                        QUERY
+                            .validate(query)
+                            .map_err(|e| format!("Query {}. {e}", i + 1))?;
+                    }
+                }
+                // Eligibility depends on the current schema and row images.
+                // OxiginWeb checks both while staging the validated statement.
+                "nowait" if !value.is_boolean() => {
+                    return Err("nowait must be a boolean.".into());
                 }
                 "k" if !value.as_u64().is_some_and(|n| (1..=100).contains(&n)) => {
                     return Err("k must be an integer from 1 to 100.".into());

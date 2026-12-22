@@ -161,7 +161,7 @@ pub async fn handle(State(app): State<App>, req: Request) -> Response {
     };
     let method = match op.as_str() {
         "schema" | "status" | "vectors" | "optimization" => Method::GET,
-        "query" | "vectors/search" => Method::POST,
+        "query" | "snapshot" | "vectors/search" => Method::POST,
         "execute" | "vectors/upsert" | "vectors/delete" if grant.write => Method::POST,
         "execute" | "vectors/upsert" | "vectors/delete" => {
             return error(
@@ -200,18 +200,24 @@ pub async fn handle(State(app): State<App>, req: Request) -> Response {
     };
     match tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        let result = run(&grant, &op, &bytes)?;
+        let Some(result) = run(&grant, &op, &bytes)? else {
+            return Ok(None);
+        };
         let encoded = serde_json::to_vec(&result).map_err(|_| "Cannot encode the response.")?;
         if encoded.len() > MAX_BYTES {
             return Err(
                 "Response exceeds 1 MiB. Request fewer rows, columns or matches.".to_string(),
             );
         }
-        Ok(encoded)
+        Ok(Some(encoded))
     })
     .await
     {
-        Ok(Ok(bytes)) => ([("content-type", "application/json")], bytes).into_response(),
+        Ok(Ok(None)) => error(
+            StatusCode::CONFLICT,
+            "Writer busy. Nothing was committed. Retry later.",
+        ),
+        Ok(Ok(Some(bytes))) => ([("content-type", "application/json")], bytes).into_response(),
         Ok(Err(message)) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
         Err(_) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -232,8 +238,15 @@ fn default_limit() -> usize {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Snapshot {
+    queries: Vec<Query>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Execute {
     sql: String,
+    #[serde(default)]
+    nowait: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -285,9 +298,41 @@ fn batch(sql: &str) -> Result<(SqlBatch, bool), String> {
     web_batch(sql)
 }
 
-fn run(grant: &Grant, op: &str, bytes: &[u8]) -> Result<Data, String> {
+fn read_query(
+    q: &Query,
+    db: &Database,
+    view: Option<&oxigindb::ReadSnapshot<'_>>,
+) -> Result<Data, String> {
+    if !(1..=ROW_LIMIT).contains(&q.limit) {
+        return Err("Use a row limit between 1 and 1000.".into());
+    }
+    let (sql, tightened) = batch(&q.sql)?;
+    if !sql.is_read_only() {
+        return Err("Only read-only SQL is allowed on /query and /snapshot.".into());
+    }
+    let result = match view {
+        Some(v) => v.execute_batch(&sql)?,
+        None => sql.execute(db)?,
+    };
+    let total = result.rows.len();
+    let rows = result
+        .rows
+        .iter()
+        .take(q.limit)
+        .map(|row| row.iter().map(scalar).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "columns": result.columns, "rows": rows, "total": total,
+        "total_capped": tightened && total == ROW_PROBE,
+        "truncated": total > q.limit, "plan": result.plan
+    }))
+}
+
+// None is reserved for a writer slot that was never acquired. An error
+// during or after commit must never be reported as safe to retry.
+fn run(grant: &Grant, op: &str, bytes: &[u8]) -> Result<Option<Data>, String> {
     let db = &grant.db;
-    Ok(match op {
+    Ok(Some(match op {
         "status" => json!({"database":grant.database,"scope":grant.scope(),"release":RELEASE}),
         "schema" => {
             let schema = db.schema()?;
@@ -300,28 +345,31 @@ fn run(grant: &Grant, op: &str, bytes: &[u8]) -> Result<Data, String> {
         }
         "optimization" => json!({"indexes":db.optimization_stats()?}),
         "vectors" => json!({"collections":db.vector_collections()?}),
-        "query" => {
-            let q: Query = parse(bytes)?;
-            if !(1..=ROW_LIMIT).contains(&q.limit) {
-                return Err("Use a row limit between 1 and 1000.".into());
+        "query" => read_query(&parse(bytes)?, db, None)?,
+        "snapshot" => {
+            let q: Snapshot = parse(bytes)?;
+            if !(1..=16).contains(&q.queries.len())
+                || q.queries.iter().map(|x| x.sql.len()).sum::<usize>() > 128 * 1024
+            {
+                return Err("Use 1 to 16 queries and at most 128 KiB of SQL in total.".into());
             }
-            let (sql, tightened) = batch(&q.sql)?;
-            if !sql.is_read_only() {
-                return Err("Only read-only SQL is allowed on /query.".into());
+            let view = db.read_snapshot()?;
+            let mut rows = Vec::with_capacity(q.queries.len());
+            let mut used = 0;
+            for query in &q.queries {
+                let result = read_query(query, db, Some(&view))?;
+                used += serde_json::to_vec(&result)
+                    .map_err(|_| "Cannot encode a query response.")?
+                    .len();
+                if used > MAX_BYTES {
+                    return Err("Snapshot response exceeds 1 MiB. Request fewer results.".into());
+                }
+                rows.push(result);
             }
-            let result = sql.execute(db)?;
-            let total = result.rows.len();
-            let rows = result
-                .rows
-                .iter()
-                .take(q.limit)
-                .map(|row| row.iter().map(scalar).collect::<Vec<_>>())
-                .collect::<Vec<_>>();
-            json!({
-                "columns": result.columns, "rows": rows, "total": total,
-                "total_capped": tightened && total == ROW_PROBE,
-                "truncated": total > q.limit, "plan": result.plan
-            })
+            Data::Object(serde_json::Map::from_iter([(
+                "results".into(),
+                Data::Array(rows),
+            )]))
         }
         "execute" if grant.write => {
             let q: Execute = parse(bytes)?;
@@ -329,7 +377,14 @@ fn run(grant: &Grant, op: &str, bytes: &[u8]) -> Result<Data, String> {
             if sql.is_read_only() {
                 return Err("Use /query for read-only SQL.".into());
             }
-            let result = sql.execute(db)?;
+            let result = if q.nowait {
+                let Some(result) = db.stage_batch(&sql)?.try_commit()? else {
+                    return Ok(None);
+                };
+                result
+            } else {
+                sql.execute(db)?
+            };
             json!({"affected":result.affected,"plan":result.plan})
         }
         "vectors/search" => {
@@ -352,5 +407,5 @@ fn run(grant: &Grant, op: &str, bytes: &[u8]) -> Result<Data, String> {
             json!({"deleted":db.vector_delete(&q.collection,&q.id)?})
         }
         _ => return Err("Access denied.".into()),
-    })
+    }))
 }

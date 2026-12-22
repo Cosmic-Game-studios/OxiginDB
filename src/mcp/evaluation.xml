@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <evaluation>
   <qa_pair>
-    <question>Inspect the shop schema. Rank customers by total euros for paid orders only. Resolve the winning customer against the customer records and return only their city, preserving accents.</question>
+    <question>Inspect the shop schema. Use oxigindb_snapshot to read the ranking of customers by total euros for paid orders and their customer records in one committed view. Return only the winning customer's city, preserving accents.</question>
     <answer>Köln</answer>
   </qa_pair>
   <qa_pair>

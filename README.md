@@ -1,8 +1,8 @@
 <h1 align="center"><img src="docs/oxigindb.svg" width="100%" alt="OxiginDB — A local database written in Rust"></h1>
 
 <p align="center">
-  <strong>v0.3.0 · Pre-Preview</strong> &nbsp;·&nbsp;
-  <a href="https://github.com/Cosmic-Game-studios/OxiginDB/releases/download/v0.3.0-pre-preview/OxiginDB-0.3.0-pre-preview-Windows-x64.zip"><strong>Download for Windows x64</strong></a> &nbsp;·&nbsp;
+  <strong>v0.4.0 · Pre-Preview</strong> &nbsp;·&nbsp;
+  <a href="https://github.com/Cosmic-Game-studios/OxiginDB/releases/download/v0.4.0-pre-preview/OxiginDB-0.4.0-pre-preview-Windows-x64.zip"><strong>Download for Windows x64</strong></a> &nbsp;·&nbsp;
   <a href="#build-from-source">Build from source</a> &nbsp;·&nbsp;
   <a href="docs/Architecture.md">Architecture</a> &nbsp;·&nbsp;
   <a href="LICENSE">MIT license</a>
@@ -21,9 +21,15 @@ If OxiginDB would help you, **[tell me what you would use it for](https://github
 
 — [Cosmic-Game-studios](https://github.com/Cosmic-Game-studios), creator and maintainer
 
-[![Join orders and customers in the visual query editor and inspect the SQL before running it](docs/Designer.png)](docs/Designer.md)
+[![The Databases workspace showing a verified inventory import, table sizes and local files](docs/Databases.png)](WEB.md#create-and-switch-databases)
 
-## New in 0.3.0
+## New in 0.4.0
+
+**Start without writing SQL.** In Web, open **Databases → New database**. Name your database, keep **Paged** selected and use the form to create your first table. In Studio, press **Ctrl+Shift+T**. Choose a primary key, set required columns and create the table or open its SQL. [Studio example](docs/New-table.png) · [Phone layout](docs/Mobile-Web.png)
+
+**Bring existing data.** [OxiginBridge](MIGRATION.md) reads supported MySQL and PostgreSQL tables, or a local bundle including exports from the optional [SQLite adapter](tools/README.md). Preview the new schema, review conversions and approve the copy in [Web](docs/Migrate-Web.png), [Studio](docs/Migrate-Studio.png) or the CLI. OxiginDB builds a separate Paged file and checks the mapped rows and indexes after reopening. Keep the original and test your application's SQL before switching.
+
+**Share a database.** Concurrent Paged readers can share the cost of opening a fresh snapshot. Writers prepare small changes concurrently and can share one durable commit. Publication stays serialized per file. [Parallel requests](PAGED.md#parallel-requests) · [Measured latency](benchmarks/contention/README.md) · [Correctness and limits](docs/Correctness.md)
 
 **Keep the database on disk.** Choose **Paged** in Web or Studio, or run `oxigindb create-paged shop.oxdb 16` to create a database with a 16 MiB page cache. Rows, primary keys, secondary indexes and exact integer totals stay in one file. Multiple local processes can share it. Readers see a consistent snapshot while write transactions commit in sequence.
 
@@ -41,7 +47,7 @@ If OxiginDB would help you, **[tell me what you would use it for](https://github
 | Task | Where to start |
 | --- | --- |
 | Build a query visually | Connect two tables in the [Web visual editor](docs/Designer.md), or press **Ctrl+J** in [Studio](docs/Studio.md) for a single-table draft. Review the SQL before running it. |
-| Connect a coding agent | Create a read-only key under **Agents & API**, then [configure OxiginMCP](MCP.md). Six read tools are available by default. Three write tools require a write key and explicit opt-in. |
+| Connect a coding agent | Create a read-only key under **Agents & API**, then [configure OxiginMCP](MCP.md). Seven read tools are available by default. Three write tools require a write key and explicit opt-in. |
 | Retrieve passages for RAG | [Store vectors with text and source metadata](VECTOR.md). Bring embeddings from your model and inspect ranked matches in **Vector search**. |
 | Connect an application | Call the [local REST API](API.md) with a per-database bearer key. Import the [OpenAPI file](docs/openapi.json) into your client. |
 | Speed up recurring filters | [Automatic indexing](OPTIMIZE.md) learns from selective scans in Classic. Paged keeps explicitly created indexes on disk. Check the active indexes and lookup counters in **Agents & API**. |
@@ -57,7 +63,7 @@ If OxiginDB would help you, **[tell me what you would use it for](https://github
 
 ## Start here
 
-Extract the [Windows package](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.3.0-pre-preview) into a writable folder. Pick the interface you want to explore. The MCP process connects to the running Web server.
+Extract the [Windows package](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.4.0-pre-preview) into a writable folder. Pick the interface you want to explore. The MCP process connects to the running Web server.
 
 | Interface | Start | Try this first |
 | --- | --- | --- |
@@ -107,6 +113,17 @@ To keep the readings, create a file and run the same example against it. The fir
 Look for **Index Seek** in the plan. Open `rooms.oxdb` with **Open** in Studio to inspect the table. To start fresh in the browser, choose **New database** as Admin and enter a name without the extension.
 
 ## Performance in the Pre-Preview
+
+The [six-pair contention tests](benchmarks/contention/README.md) used fresh Paged files on one Windows machine. Each of eight clients issued individual prepared calls on a shared handle. All 144 databases passed verification after reopening.
+
+| Eight clients, median operations per second | v0.3.0 | v0.4.0 |
+| --- | ---: | ---: |
+| Primary-key read | 159,298 | **813,503** |
+| Insert | 1,851 | **7,841** |
+| Update | 2,266 | **6,744** |
+| Mixed reads and updates | 8,422 | **24,041** |
+
+Trade-offs matter. Single-client inserts fell from 2,409 to 1,624 per second. With eight clients, the 99th percentile for a read fell from 532.5 to 17.9 µs in the read-only test and rose from 51.3 to 141.7 µs in the mixed test. See the [request distributions](benchmarks/contention/results.csv) before choosing a configuration.
 
 The [six-round storage test](benchmarks/paged/README.md) used 196,608 rows containing 192 MiB of text. Each reading came from a fresh Windows process on one machine with the OS file cache enabled.
 
@@ -158,7 +175,7 @@ cargo run --release --locked --no-default-features -- --memory --file examples/q
 
 | Goal | Command |
 | --- | --- |
-| Run the browser app | `cargo run --release --locked --no-default-features --features web --bin OxiginWeb` |
+| Run the browser app | `cargo run --release --locked --no-default-features --features web,mysql --bin OxiginWeb` |
 | Run the desktop app | `cargo run --release --locked --bin OxiginStudio` |
 | Build all seven applications | `cargo build --release --locked` |
 | Run the test suite | `cargo test --release --locked` |

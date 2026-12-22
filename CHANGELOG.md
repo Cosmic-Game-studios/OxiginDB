@@ -1,5 +1,17 @@
 # Release history
 
+## [v0.4.0 · Pre-Preview](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.4.0-pre-preview)
+
+- Create tables with a guided form in Web and Studio. See local files, storage and tables together in the [Databases workspace](WEB.md#create-and-switch-databases).
+- [Import into a new Paged file](MIGRATION.md) with schema review and verification of mapped rows and indexes after reopening. Includes read-only connectors for supported MySQL and PostgreSQL sources and an optional offline SQLite conversion script.
+- [Share read snapshots and prepare writes concurrently](PAGED.md#parallel-requests). Small contended writes can group commits on one handle. Explicit intents can return busy or reject changes to the staged row or schema.
+- Fetch consistent multi-query results with [POST /snapshot](API.md) and [oxigindb_snapshot](MCP.md). Request `nowait` for eligible single-row writes.
+- Review [paired performance results](benchmarks/contention/README.md), [proofs and assumptions](docs/Correctness.md) and the [finite differential checks](src/paged/parallel_tests.rs).
+
+**Upgrade.** Back up test files and close older processes. This version preserves the 0.3.0 Paged and Classic formats. External migration is a one-time conversion to OxiginDB SQL. Source-specific constraints, generators, collations and drivers may require application changes.
+
+[Windows x64 download](https://github.com/Cosmic-Game-studios/OxiginDB/releases/download/v0.4.0-pre-preview/OxiginDB-0.4.0-pre-preview-Windows-x64.zip)
+
 ## [v0.3.0 · Pre-Preview](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.3.0-pre-preview)
 
 ### Disk-backed tables and indexes

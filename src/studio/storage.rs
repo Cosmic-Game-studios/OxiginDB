@@ -122,25 +122,33 @@ impl Studio {
             return;
         };
         let lang = self.lang;
-        let id = Id::new("new-database");
-        let frame = Frame::window(&ctx.style())
-            .fill(TOP)
-            .inner_margin(24)
-            .corner_radius(12.);
-        let modal = Modal::new(id)
-            .area(Modal::default_area(id).fade_in(false))
-            .frame(frame)
-            .show(ctx, |ui| picker(ui, &mut choice, lang));
+        let modal = workspace::dialog("new-database").show(ctx, |ui| picker(ui, &mut choice, lang));
         if modal.should_close() {
             return;
         }
-        if !modal.inner || !self.pick_database(Some(choice)) {
+        let switched = match modal.inner {
+            Next::File => self.pick_database(Some(choice)),
+            Next::Open => self.pick_database(None),
+            Next::Migrate => {
+                self.open_migration();
+                true
+            }
+            Next::None => false,
+        };
+        if !switched {
             self.new_storage = Some(choice);
         }
     }
 }
 
-fn picker(ui: &mut Ui, choice: &mut Storage, lang: Lang) -> bool {
+enum Next {
+    None,
+    File,
+    Open,
+    Migrate,
+}
+
+fn picker(ui: &mut Ui, choice: &mut Storage, lang: Lang) -> Next {
     ui.set_width(510.);
     ui.horizontal(|ui| {
         let (_, r) = ui.allocate_space(vec2(24., 30.));
@@ -167,14 +175,22 @@ fn picker(ui: &mut Ui, choice: &mut Storage, lang: Lang) -> bool {
     ui.add_space(10.);
     ui.separator();
     ui.add_space(6.);
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let text = lang.text("Choose file…", "Datei wählen…");
-        let choose = Button::new(RichText::new(text).color(DARK).font(bold(14.))).fill(ACC);
-        let next = ui.add(choose).clicked();
-        if ui.button(lang.text("Cancel", "Abbrechen")).clicked() {
-            ui.close();
+    let mut next = Next::None;
+    ui.horizontal(|ui| {
+        if ui.button(lang.text("Open…", "Öffnen…")).clicked() {
+            next = Next::Open
         }
-        next
-    })
-    .inner
+        if ui.button(lang.text("Migrate…", "Migrieren…")).clicked() {
+            next = Next::Migrate
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if workspace::primary(ui, true, lang.text("Choose file…", "Datei wählen…")) {
+                next = Next::File;
+            }
+            if ui.button(lang.text("Cancel", "Abbrechen")).clicked() {
+                ui.close();
+            }
+        });
+    });
+    next
 }

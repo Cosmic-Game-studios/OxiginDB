@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "OxiginDB local HTTP API",
-    "version": "0.3.0-pre-preview",
+    "version": "0.4.0-pre-preview",
     "description": "OxiginWeb serves this API on loopback. Each bearer key grants read or write access to one database. Write access includes read access. GET requests have no body. POST requests require application/json. Query strings are rejected. Request bodies and serialized success responses are each limited to 1 MiB."
   },
   "servers": [
@@ -308,6 +308,16 @@
           "408": {
             "$ref": "#/components/responses/Timeout"
           },
+          "409": {
+            "description": "Writer busy. This request made no changes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
           },
@@ -564,6 +574,79 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Deletion"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Busy"
+          }
+        }
+      }
+    },
+    "/snapshot": {
+      "post": {
+        "operationId": "snapshot",
+        "tags": [
+          "SQL"
+        ],
+        "summary": "Read several results from one Paged snapshot",
+        "description": "1 to 16 read-only query objects, up to 128 KiB of SQL in aggregate. The combined response must fit in 1 MiB.",
+        "x-required-access": "read",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SnapshotRequest"
+              },
+              "example": {
+                "queries": [
+                  {
+                    "sql": "SHOW TABLES"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "One result per query, in request order.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SnapshotResponse"
                 }
               }
             }
@@ -875,6 +958,11 @@
         "properties": {
           "sql": {
             "$ref": "#/components/schemas/Sql"
+          },
+          "nowait": {
+            "type": "boolean",
+            "default": false,
+            "description": "Paged only. Try the writer slot once for one small INSERT or unique-key UPDATE or DELETE. Returns HTTP 409 when busy. Success still waits for durable storage."
           }
         }
       },
@@ -1119,6 +1207,40 @@
           "error": {
             "type": "string",
             "description": "Message for the caller. Use the HTTP status code for control flow."
+          }
+        }
+      },
+      "SnapshotRequest": {
+        "type": "object",
+        "required": [
+          "queries"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "queries": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": {
+              "$ref": "#/components/schemas/QueryRequest"
+            }
+          }
+        }
+      },
+      "SnapshotResponse": {
+        "type": "object",
+        "required": [
+          "results"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "results": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": {
+              "$ref": "#/components/schemas/QueryResult"
+            }
           }
         }
       }

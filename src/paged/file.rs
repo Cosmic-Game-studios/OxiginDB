@@ -146,7 +146,9 @@ fn make(file: File, cache: usize, init: bool) -> Db<Database> {
         db,
         cache,
         metadata,
-        commits: Default::default(),
+        writers: Default::default(),
+        catalogs: Default::default(),
+        readers: Default::default(),
     };
     disk.read(|_| Ok(()))?;
     Ok(Database {

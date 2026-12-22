@@ -93,7 +93,7 @@ tbody tr:hover{background:var(--soft)}
 .login .brand .version{text-align:left}
 .crumb{max-width:22vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block}
 header h1{white-space:nowrap}
-aside .connection{gap:10px;text-align:left}
+aside .connection{gap:7px;padding-inline:12px;text-align:left}
 aside button.connection:hover{border-color:#52dcb9;background:#20313c}
 .db-current{min-width:0;flex:1}
 .db-current b,.db-option,.db-option strong{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
