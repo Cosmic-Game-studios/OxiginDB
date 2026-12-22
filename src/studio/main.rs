@@ -4,9 +4,11 @@ mod builder;
 mod chart;
 mod complete;
 mod editor;
+mod grid;
 mod guide;
 mod highlight;
 mod migrate;
+mod palette;
 mod results;
 mod sidebar;
 mod storage;
@@ -160,6 +162,7 @@ struct Tab {
     elapsed: Duration,
     view: View,
     order: Vec<usize>,
+    grid: grid::Selection,
     sort: Option<(usize, bool)>,
     filter: String,
     searching: bool,
@@ -194,6 +197,7 @@ impl Tab {
             elapsed: Duration::ZERO,
             view: View::Table,
             order: vec![],
+            grid: Default::default(),
             sort: None,
             filter: String::new(),
             searching: false,
@@ -212,6 +216,7 @@ impl Tab {
         self.result = Some(done.result);
         self.view = View::Table;
         self.sort = None;
+        self.grid = Default::default();
         self.axes = None;
         self.searching = false;
         self.filter.clear();
@@ -275,6 +280,9 @@ struct Studio {
     path: Option<PathBuf>,
     schema: Schema,
     tabs: Vec<Tab>,
+    closed: Vec<palette::Draft>,
+    palette: Option<palette::Palette>,
+    return_focus: Option<Id>,
     active: usize,
     next: usize,
     log: Vec<Log>,
@@ -322,6 +330,9 @@ impl Studio {
             path,
             schema,
             tabs: vec![],
+            closed: vec![],
+            palette: None,
+            return_focus: None,
             active: 0,
             next: 0,
             log: vec![],
@@ -346,7 +357,14 @@ impl Studio {
         match std::env::var("OXIGIN_VIEW").as_deref() {
             Ok("chart") if s.tabs.len() > 1 => s.active = 1,
             Ok("plan") => s.tabs[0].view = View::Plan,
-            Ok("help") => s.help = true,
+            Ok("help" | "small-help") => s.help = true,
+            Ok("palette" | "small-palette") => s.palette = Some(Default::default()),
+            Ok("grid" | "small-grid" | "row" | "small-row") if s.sample => {
+                let grid = &mut s.tabs[0].grid;
+                grid.cell = Some((2, 1));
+                grid.reveal = true;
+                grid.inspect = std::env::var("OXIGIN_VIEW").is_ok_and(|v| v.ends_with("row"));
+            }
             Ok("builder") => s.builder_example(),
             Ok("storage") => s.new_storage = Some(Storage::default()),
             Ok("first" | "small-first") => s.open_guide(),
@@ -373,6 +391,9 @@ impl Studio {
     }
     fn start_tabs(&mut self) {
         self.tabs.clear();
+        self.closed.clear();
+        self.palette = None;
+        self.return_focus = None;
         self.active = 0;
         self.log.clear();
         self.search.clear();
@@ -545,10 +566,11 @@ impl Studio {
             );
             return;
         }
-        if !self.resolve_unsaved(idx) {
+        if !self.resolve_unsaved(idx, true) {
             return;
         }
-        self.tabs.remove(idx);
+        let tab = self.tabs.remove(idx);
+        self.remember_tab(tab);
         if self.tabs.is_empty() {
             self.add_named("Query", "Abfrage", "");
         } else if self.active > idx || self.active >= self.tabs.len() {
@@ -557,15 +579,22 @@ impl Studio {
         self.full = false;
         self.focus = true;
     }
-    fn resolve_unsaved(&mut self, idx: usize) -> bool {
+    fn resolve_unsaved(&mut self, idx: usize, closing_tab: bool) -> bool {
         let tab = &self.tabs[idx];
         if !tab.dirty {
             return true;
         }
-        let prompt = self.lang.text(
+        let prompt = if closing_tab && palette::Draft::fits(tab) {
+            self.lang.text(
+                "Save this SQL? No keeps a temporary copy in this workspace. Press Ctrl+Shift+R to reopen it. Cancel keeps the tab open.",
+                "SQL speichern? Nein behält vorübergehend eine Kopie in diesem Arbeitsbereich. Strg+Shift+R öffnet sie wieder. Abbrechen lässt den Tab offen.",
+            )
+        } else {
+            self.lang.text(
             "Save the SQL in this tab? Choose No to discard the edits or Cancel to keep working. Changes already applied to the database will remain.",
             "SQL in diesem Tab speichern? Nein verwirft die Bearbeitung, Abbrechen lässt den Tab offen. Bereits ausgeführte Änderungen bleiben erhalten.",
-        );
+        )
+        };
         let answer = MessageDialog::new()
             .set_title(self.lang.text("Unsaved SQL", "Ungespeichertes SQL"))
             .set_description(format!("{}  ·  Tab {}\n\n{prompt}", tab.title, idx + 1))
@@ -579,7 +608,7 @@ impl Studio {
         }
     }
     fn resolve_all(&mut self) -> bool {
-        (0..self.tabs.len()).all(|i| self.resolve_unsaved(i))
+        (0..self.tabs.len()).all(|i| self.resolve_unsaved(i, false))
     }
     fn switch(&mut self, create: bool) {
         if self.pending.is_some() {
@@ -664,8 +693,36 @@ impl Studio {
         }
         false
     }
+    fn focus_filter(&mut self, ctx: &Context) {
+        let t = &mut self.tabs[self.active];
+        if t.result
+            .as_ref()
+            .is_some_and(|r| r.as_ref().is_ok_and(|q| !q.columns.is_empty()))
+        {
+            if t.view != View::Chart {
+                t.view = View::Table;
+            }
+            t.searching = true;
+            self.focus = false;
+            ctx.memory_mut(|m| m.request_focus(sidebar::search_id("filterbox")));
+        } else {
+            self.notify(self.lang.text(
+                "Run a query with rows first.",
+                "Zuerst eine Abfrage mit Zeilen ausführen.",
+            ));
+        }
+    }
+
     fn shortcuts(&mut self, ctx: &Context) {
         let shift = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, k));
+        if shift(Key::F) {
+            self.focus_tables(ctx);
+            return;
+        }
+        if shift(Key::R) {
+            self.reopen_tab();
+            return;
+        }
         if shift(Key::T) {
             self.open_guide();
             return;
@@ -679,6 +736,25 @@ impl Studio {
             return;
         }
         let ctrl = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
+        if ctrl(Key::K) {
+            self.open_palette(ctx);
+            return;
+        }
+        if ctrl(Key::G) {
+            self.focus_grid(ctx);
+            return;
+        }
+        if ctrl(Key::PageDown) {
+            self.switch_tab((self.active + 1) % self.tabs.len());
+            return;
+        }
+        if ctrl(Key::PageUp) {
+            self.switch_tab((self.active + self.tabs.len() - 1) % self.tabs.len());
+            return;
+        }
+        if self.grid_keys(ctx) {
+            return;
+        }
         if ctrl(Key::N) {
             self.switch(true);
             return;
@@ -691,33 +767,12 @@ impl Studio {
             self.close_tab(self.active);
             return;
         }
-        if ctrl(Key::K) {
-            self.sidebar = true;
-            self.focus = false;
-            ctx.memory_mut(|m| m.request_focus(sidebar::search_id("tables")));
-        }
         if ctrl(Key::E) {
             self.full = false;
             self.focus = true;
         }
         if ctrl(Key::F) {
-            let t = &mut self.tabs[self.active];
-            if t.result
-                .as_ref()
-                .is_some_and(|r| r.as_ref().is_ok_and(|q| !q.columns.is_empty()))
-            {
-                if t.view != View::Chart {
-                    t.view = View::Table;
-                }
-                t.searching = true;
-                self.focus = false;
-                ctx.memory_mut(|m| m.request_focus(sidebar::search_id("filterbox")));
-            } else {
-                self.notify(self.lang.text(
-                    "Run a query with rows first.",
-                    "Zuerst eine Abfrage mit Zeilen ausführen.",
-                ));
-            }
+            self.focus_filter(ctx);
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F6)) {
             self.full = !self.full;
@@ -814,6 +869,8 @@ impl Studio {
             }
         }
         if !self.help
+            && self.palette.is_none()
+            && !self.tabs[self.active].grid.inspect
             && self.builder.is_none()
             && self.new_storage.is_none()
             && self.guide.is_none()
@@ -877,8 +934,17 @@ impl Studio {
                 );
                 self.status(ui, w, h);
             });
+        // A dismissed modal still owns its layer during the following
+        // layout pass. Restore focus after the target widget is registered.
+        if let Some(id) = self.return_focus.take() {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
         if self.opening.is_some() {
             self.opening_modal(ctx);
+        } else if self.palette.is_some() {
+            self.palette_modal(ctx);
+        } else if self.tabs[self.active].grid.inspect {
+            self.row_modal(ctx);
         } else if self.guide.is_some() {
             self.guide_modal(ctx);
         } else if self.migration.is_some() {

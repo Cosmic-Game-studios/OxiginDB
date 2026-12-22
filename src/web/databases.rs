@@ -8,6 +8,7 @@ pub(super) enum Section {
     #[default]
     Overview,
     Builder,
+    Created,
     Migration,
 }
 
@@ -54,6 +55,11 @@ fn table_sql(f: &Fields) -> Result<(String, String), String> {
         if value.trim().is_empty() && !required {
             continue;
         }
+        if value.trim().is_empty() {
+            return Err(format!(
+                "Name column {i} or uncheck Required to leave it out."
+            ));
+        }
         let column = identifier(value, &format!("Column {i}"))?;
         if names.contains(&column) {
             return Err(format!("The column name “{column}” is already in use."));
@@ -91,10 +97,9 @@ impl Workspace {
         let (name, sql) = table_sql(f)?;
         db.execute(&sql)?;
         self.home = Home::default();
+        self.home.section = Section::Created;
         self.select_table(&name);
-        self.note = Some(format!(
-            "Created {name}. View its columns in Data explorer or build a query in Visual editor."
-        ));
+        self.note = Some(format!("Created {name}. You can now add your first row."));
         Ok(())
     }
 }
@@ -128,7 +133,8 @@ fn builder(ws: &Workspace, empty: bool, token: &str) -> String {
             };
             let _ = write!(
                 rows,
-                r#"<details{open}><summary>Add more columns</summary>"#
+                r#"<details{open}><summary>Add more columns</summary>
+                <p>Leave unused names blank. Use the SQL editor for more than five columns.</p>"#
             );
         }
         let key = format!("column{i}");
@@ -140,29 +146,29 @@ fn builder(ws: &Workspace, empty: bool, token: &str) -> String {
         let _ = write!(
             rows,
             r#"<div class="dh-col">
-        <label>Column {i}<input name="{key}" value="{}" maxlength="48" placeholder="{}" autocomplete="off"></label>
-        <label>Data type<select name="type{i}">{}</select></label>
-        <label class="dh-check"><input type="checkbox" name="required{i}"{checked}>Required</label></div>"#,
+        <input aria-label="Column {i} name" name="{key}" value="{}" maxlength="48" placeholder="Column {i}" autocomplete="off" spellcheck="false">
+        <select aria-label="Column {i} data type" name="type{i}">{}</select>
+        <label class="dh-check"><input type="checkbox" aria-label="Required for column {i}" name="required{i}"{checked}>Required</label></div>"#,
             value(&key, if i == 1 { "name" } else { "" }),
-            if i == 1 { "name" } else { "Optional" },
             types(&format!("type{i}"), false)
         );
     }
     format!(
         r#"<section class="panel dh-card dh-build">
         <div class="dh-heading">{}<h2>{}</h2></div>
-        <p>Use letters, digits and underscores. Start with a letter. Names are saved in lowercase.</p>
+        <p class="dh-intro">Use the starter columns or customize them.</p>
         {}{}
-        <label>Table name<input required maxlength="48" name="table_name" value="{}" placeholder="projects" autocomplete="off"></label>
+        <label>Table name<input required maxlength="48" name="table_name" value="{}" placeholder="projects" aria-describedby="dh-naming" autocomplete="off" spellcheck="false"></label>
+        <small id="dh-naming">Start with a letter. Use A–Z, digits and underscores. Names are saved in lowercase.</small>
+        <fieldset><legend>Columns</legend>
+        <div aria-hidden="true" class="dh-col dh-labels"><span>Column name</span><span>Data type</span><span>Rule</span></div>
         <div class="dh-col dh-key">
-        <label>Primary key<input required maxlength="48" name="pk_name" value="{}" autocomplete="off"></label>
-        <label>Data type<select name="pk_type">{}</select></label>
-        <span>{} Unique</span>
-        <p>Supply a different key for every row, such as a project number.</p></div>
-        <p>Leave unused columns blank. Required columns must have a value in every row.</p>
-        {rows}</details>
-        <div class="dh-actions"><button class="btn primary">{} Create table</button>
-        <a href="/?page=import" class="btn">Import CSV instead</a>{}</div></form></section>"#,
+        <input aria-label="Primary key name" required maxlength="48" name="pk_name" value="{}" autocomplete="off" spellcheck="false">
+        <select aria-label="Primary key data type" name="pk_type">{}</select>
+        <span>{} Primary key</span></div>
+        {rows}</details></fieldset>
+        <div class="dh-tip">{}<p>Give each row a unique key, such as <code>1</code> or <code>2</code>. Check <strong>Required</strong> to prevent missing values.</p></div>
+        <div class="dh-actions">{}<button class="btn primary">{} Create table</button></div></form></section>"#,
         icon("grid"),
         if empty {
             "Create your first table"
@@ -175,12 +181,13 @@ fn builder(ws: &Workspace, empty: bool, token: &str) -> String {
         value("pk_name", "id"),
         types("pk_type", true),
         icon("keys"),
-        icon("plus"),
+        icon("keys"),
         if empty {
             ""
         } else {
-            r#"<a href="/?page=databases">Cancel</a>"#
-        }
+            r#"<a class="btn" href="/?page=databases">Cancel</a>"#
+        },
+        icon("plus")
     )
 }
 
@@ -254,8 +261,9 @@ fn databases(ws: &Workspace, token: &str) -> String {
     }
     format!(
         r#"<section class="panel dh-card"><div class="dh-heading"><h2>Local databases</h2><span class="dh-number">{}</span></div>
-        <p>Copy unsaved SQL before switching. Opening another database closes your tabs and clears session history.</p>
-        <div class="dh-list">{items}</div><button class="btn dh-wide" popovertarget="db-new">{} New database</button>
+        <div class="dh-list">{items}</div>
+        <p class="dh-switch-note">Switch back in this session to restore recent SQL tabs. Switching clears results and query history.</p>
+        <button class="btn dh-wide" popovertarget="db-new">{} New database</button>
         <details class="dh-trash"><summary>{} Trash ({})</summary>
         <p>Switch all sessions away and revoke active API keys before moving a database. The startup file is protected.</p>
         {trash}</details></section>"#,
@@ -277,14 +285,42 @@ pub(super) fn metric(count: u64, noun: &str) -> String {
     format!("{count} {noun}{suffix}")
 }
 
-fn schema_list(schema: &Schema, token: &str) -> String {
+fn schema_list(schema: &Schema, token: &str, admin: bool, created: Option<&str>) -> String {
     let mut html = String::from(
         r#"<section class="panel dh-card"><div class="dh-heading"><h2>Tables</h2><a href="/?page=explorer">Data explorer →</a></div>"#,
     );
-    for table in visible(schema).take(8) {
+    // Keep a newly created table in reach even beyond the eight-table preview.
+    let first = created.and_then(|name| visible(schema).find(|t| t.name == name));
+    let rest = visible(schema).filter(|t| Some(t.name.as_str()) != created);
+    for table in first.into_iter().chain(rest).take(8) {
+        let next = if admin && table.rows == 0 {
+            button(
+                token,
+                "row_new",
+                &[("name", &table.name)],
+                if Some(table.name.as_str()) == created {
+                    "btn primary"
+                } else {
+                    "btn"
+                },
+                "plus",
+                &format!("Add first row to {}", table.name),
+                "Add first row",
+            )
+        } else {
+            button(
+                token,
+                "open",
+                &[("name", &table.name)],
+                "btn",
+                "",
+                &format!("Query {}", table.name),
+                "Query",
+            )
+        };
         let _ = write!(
             html,
-            r#"<div class="dh-db">{}<div><strong>{}</strong><small>{} · {}</small></div>{}{}</div>"#,
+            r#"<div class="dh-db dh-table">{}<div><strong>{}</strong><small>{} · {}</small></div><div class="dh-actions">{}{next}</div></div>"#,
             icon("grid"),
             h(&table.name),
             metric(table.columns.len() as u64, "column"),
@@ -297,15 +333,6 @@ fn schema_list(schema: &Schema, token: &str) -> String {
                 "",
                 &format!("Inspect schema of {}", table.name),
                 "Schema"
-            ),
-            button(
-                token,
-                "open",
-                &[("name", &table.name)],
-                "btn",
-                "",
-                &format!("Query {}", table.name),
-                "Query"
             )
         );
     }
@@ -346,8 +373,9 @@ pub(super) fn render(
     let name = h(&ws.db_name);
     let count = visible(schema).count();
     let rows = visible(schema).map(|t| t.rows as u128).sum::<u128>();
+    let compact = if admin && count == 0 { " dh-empty" } else { "" };
     let stats = format!(
-        r#"<section class="panel dh-active">
+        r#"<section class="panel dh-active{compact}">
         <div class="dh-heading"><span class="dh-mark">{}</span><div><small class="dh-status"><i></i> Connected</small>
         <h2>{name}</h2><small>{}</small></div></div>
         <dl><div><dt>Tables</dt><dd>{count}</dd></div><div><dt>Rows</dt><dd>{rows}</dd></div><div><dt>File size</dt><dd>{}</dd></div></dl></section>"#,
@@ -357,65 +385,154 @@ pub(super) fn render(
     );
     let mut main = stats;
     let mut rail = String::new();
+    let building = admin && (count == 0 || ws.home.section == Section::Builder);
+    let created = (admin && ws.home.section == Section::Created).then_some(ws.table.as_str());
+    if building {
+        main.push_str(&builder(ws, count == 0, token));
+    }
+    if created.is_some() && count > 0 {
+        main.push_str(&schema_list(schema, token, admin, created));
+    }
     if admin {
         let flow = ws.transfer.label();
-        let _ = write!(
-            main,
-            r#"<div class="dh-actions">{}<a class="btn" href="/?page=import">{} Import CSV</a>
-        <a class="btn" href="/?page=databases&amp;flow=migrate">{} {flow}</a></div>"#,
-            if count > 0 && ws.home.section != Section::Builder {
-                format!(
-                    r#"<a class="btn primary" href="/?page=databases&amp;flow=table">{} Create table</a>"#,
-                    icon("plus")
-                )
+        if !building || count == 0 {
+            main.push_str(r#"<div class="dh-actions dh-start">"#);
+            if count == 0 {
+                main.push_str("<strong>Already have data?</strong>");
             } else {
-                String::new()
-            },
-            icon("import"),
-            icon("transfer")
-        );
-        if count == 0 || ws.home.section == Section::Builder {
-            main.push_str(&builder(ws, count == 0, token));
+                let class = if created.is_some() {
+                    "btn"
+                } else {
+                    "btn primary"
+                };
+                let _ = write!(
+                    main,
+                    r#"<a class="{class}" href="/?page=databases&amp;flow=table">{} Create table</a>"#,
+                    icon("plus")
+                );
+            }
+            let _ = write!(
+                main,
+                r#"<a class="btn" href="/?page=import">{} Import CSV</a>
+                <a class="btn" href="/?page=databases&amp;flow=migrate">{} {flow}</a></div>"#,
+                icon("import"),
+                icon("transfer")
+            );
         }
         rail.push_str(&databases(ws, token));
     } else {
         main.push_str("<p>Only administrators can manage databases.</p>");
     }
-    if count > 0 {
-        main.push_str(&schema_list(schema, token))
+    if count > 0 && !building && created.is_none() {
+        main.push_str(&schema_list(schema, token, admin, None))
     }
-    let _ = write!(
-        rail,
-        r#"<section class="panel dh-card"><h2>Next steps</h2>{}{}{}</section>"#,
-        link(
-            "designer",
-            "designer",
-            "Visual editor",
-            "Build a query by choosing columns."
-        ),
-        link(
-            "explorer",
-            "grid",
-            "Data explorer",
-            "Inspect column types and indexes."
-        ),
-        if admin {
+    if count > 0 && !building {
+        let _ = write!(
+            rail,
+            r#"<section class="panel dh-card"><h2>Next steps</h2>{}{}{}</section>"#,
             link(
-                "agents",
-                "agents",
-                "Connect a coding agent",
-                "Start with a read-only API key.",
-            )
-        } else {
+                "designer",
+                "designer",
+                "Visual editor",
+                "Build a query by choosing columns."
+            ),
             link(
-                "analytics",
-                "analytics",
-                "Analytics",
-                "Profile columns and missing values.",
-            )
-        }
-    );
+                "explorer",
+                "grid",
+                "Data explorer",
+                "Inspect column types and indexes."
+            ),
+            if admin {
+                link(
+                    "agents",
+                    "agents",
+                    "Connect a coding agent",
+                    "Start with a read-only API key.",
+                )
+            } else {
+                link(
+                    "analytics",
+                    "analytics",
+                    "Analytics",
+                    "Profile columns and missing values.",
+                )
+            }
+        );
+    }
     format!(
         r#"<div class="dh dh-home"><div class="dh-stack">{main}</div><div class="dh-stack">{rail}</div></div>"#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn starter() -> Fields {
+        Fields::from([
+            ("table_name".into(), "Projects".into()),
+            ("pk_name".into(), "id".into()),
+            ("pk_type".into(), "INTEGER".into()),
+            ("column1".into(), "name".into()),
+            ("type1".into(), "TEXT".into()),
+        ])
+    }
+
+    #[test]
+    fn empty_database_has_one_import_and_keeps_an_invalid_extra_column_open() {
+        let db = Database::memory();
+        let mut ws = Workspace::new();
+        let schema = db.schema().unwrap();
+        let page = render(&ws, &db, &schema, true, "");
+        assert_eq!(page.matches("Import CSV").count(), 1);
+        assert!(page.contains("Create your first table") && page.contains("Migrate database"));
+        let mut fields = starter();
+        fields.insert("required3".into(), "on".into());
+        let error = ws.create_table(&db, &fields).unwrap_err();
+        assert!(error.contains("uncheck Required"));
+        let page = render(&ws, &db, &schema, true, "");
+        assert!(page.contains("<details open>") && page.contains(r#"name="required3" checked"#));
+        assert!(page.contains(r#"value="Projects""#));
+        assert!(db.schema().unwrap().tables.is_empty());
+    }
+
+    #[test]
+    fn new_table_is_first_even_beyond_preview_and_only_admin_gets_row_form() {
+        let db = Database::memory();
+        let mut ws = Workspace::new();
+        for i in 0..10 {
+            db.execute(&format!("CREATE TABLE a{i} (id INT)")).unwrap();
+        }
+        ws.create_table(&db, &starter()).unwrap();
+        let schema = db.schema().unwrap();
+        let html = render(&ws, &db, &schema, true, "csrf-marker");
+        let first = html
+            .split_once("dh-table")
+            .unwrap()
+            .1
+            .split("dh-table")
+            .next()
+            .unwrap();
+        let row_form = format!(
+            "{}{}",
+            form("csrf-marker", "row_new"),
+            hidden("name", "projects")
+        );
+        assert!(first.contains(&row_form));
+        assert!(first.contains("Add first row to projects"));
+        assert_eq!(html.matches("dh-table").count(), 8);
+        assert!(!render(&ws, &db, &schema, false, "").contains("row_new"));
+        let open = Fields::from([
+            ("action".into(), "row_new".into()),
+            ("name".into(), "projects".into()),
+        ]);
+        ws.action(&db, true, &open).unwrap();
+        assert_eq!(ws.page, "explorer");
+        let editor = super::super::entry::render(&ws, true, "").unwrap();
+        assert!(editor.contains("projects") && editor.contains(r#"name="v1""#));
+        db.execute("INSERT INTO projects VALUES (1,'Site')")
+            .unwrap();
+        let html = render(&ws, &db, &db.schema().unwrap(), true, "");
+        assert!(html.contains("Query projects") && !html.contains("Add first row to projects"));
+    }
 }

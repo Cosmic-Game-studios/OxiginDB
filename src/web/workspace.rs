@@ -9,6 +9,10 @@ mod databases;
 mod demo;
 #[path = "designer.rs"]
 mod designer;
+#[path = "drafts.rs"]
+mod drafts;
+#[path = "entry.rs"]
+mod entry;
 #[path = "integrations.rs"]
 mod integrations;
 #[path = "profile.rs"]
@@ -37,9 +41,13 @@ pub const CSS: &str = concat!(
     "\n",
     include_str!("integrations.css"),
     "\n",
-    include_str!("databases.css")
+    include_str!("databases.css"),
+    "\n",
+    include_str!("entry.css"),
+    "\n",
+    include_str!("workspace.css")
 );
-pub const JS: &str = "";
+pub const JS: &str = include_str!("ui.js");
 pub enum Reply {
     Html(String),
     Csv(String),
@@ -167,6 +175,8 @@ struct Entry {
     ok: bool,
 }
 pub struct Workspace {
+    drafts: drafts::Drafts,
+    entry: entry::Form,
     transfer: transfer::Transfer,
     home: databases::Home,
     tools: integrations::Tools,
@@ -194,6 +204,8 @@ pub struct Workspace {
 impl Workspace {
     pub fn new() -> Self {
         Self {
+            drafts: Default::default(),
+            entry: Default::default(),
             transfer: Default::default(),
             home: Default::default(),
             designer: Default::default(),
@@ -223,19 +235,6 @@ impl Workspace {
         self.db_name = active;
         self.db_names = names;
     }
-    pub fn reset_for_database(&mut self, name: &str, create: bool) {
-        let dark = self.dark;
-        // Imports always target a fresh file, independent of the current handle.
-        let transfer = std::mem::take(&mut self.transfer);
-        *self = Self::new();
-        self.transfer = transfer;
-        self.dark = dark;
-        self.note = Some(if create {
-            format!("Created {name}. Your database is empty.")
-        } else {
-            format!("Opened {name}.")
-        });
-    }
     pub fn report_error(&mut self, e: String) {
         self.note = None;
         self.issue = Some(e);
@@ -246,14 +245,23 @@ impl Workspace {
     }
     fn init(&mut self, db: &Database, admin: bool) {
         self.initialized = true;
-        if let Ok(schema) = db.schema() {
-            if let Some(first) = schema
-                .tables
-                .iter()
-                .find(|t| !t.name.starts_with("__oxigin_"))
-            {
-                self.select_table(&first.name);
-            }
+        let schema = db.schema();
+        if let Ok(schema) = &schema
+            && !schema.tables.iter().any(|t| t.name == self.table)
+        {
+            self.select_table(
+                schema
+                    .tables
+                    .iter()
+                    .find(|t| !t.name.starts_with("__oxigin_"))
+                    .map_or("", |t| t.name.as_str()),
+            );
+        }
+        // Even a failed schema lookup must not trigger execution of restored SQL.
+        if self.drafts.restored {
+            return;
+        }
+        if let Ok(schema) = schema {
             let has_columns = |name: &str, required: &[&str]| {
                 schema.tables.iter().any(|t| {
                     t.name == name
@@ -302,7 +310,11 @@ impl Workspace {
     }
     fn new_sheet(&mut self, name: &str, sql: &str) -> Result<(), String> {
         if self.tabs.len() >= 12 {
-            return Err("Close a tab before adding another one (12 tabs per session).".into());
+            return Err("Close a tab before adding another one (12 tabs per database).".into());
+        }
+        drafts::check_size(sql)?;
+        if name.len() > drafts::NAME_LIMIT {
+            return Err("This table name is too long for a tab. Open it with a SQL query.".into());
         }
         self.tabs.push(Sheet::new(name, sql));
         self.current = self.tabs.len() - 1;
@@ -346,17 +358,7 @@ impl Workspace {
         {
             return Err("The active collection changed. Reopen the document and try again.".into());
         }
-        if let Some(sql) = f.get("sql") {
-            if sql.len() > 128 * 1024 {
-                return Err("Editor limit reached (128 KiB). Use Import for CSV data.".into());
-            }
-            let sheet = &mut self.tabs[self.current];
-            let normalized = sql.replace("\r\n", "\n");
-            if sheet.sql != normalized {
-                sheet.sql = normalized;
-                sheet.edited = true;
-            }
-        }
+        self.save_editor_input(f)?;
         let param = |name| if arg.is_empty() { field(f, name) } else { arg };
         let num = |name| param(name).parse::<usize>().unwrap_or(0);
         if matches!(
@@ -378,12 +380,14 @@ impl Workspace {
                 self.home.section = databases::Section::Overview;
             }
             "create_table" => self.create_table(db, f)?,
+            a if a.starts_with("row_") => entry::action(self, db, admin, f)?,
             a if a.starts_with("design_") => designer::action(self, db, f)?,
             a if a.starts_with("vector_") => integrations::action(self, db, admin, f)?,
             "theme" => self.dark = !self.dark,
             "draft" => self.note = Some("Draft kept in this browser session.".into()),
             "command" => {
                 let cmd = field(f, "command").trim();
+                drafts::check_size(cmd)?;
                 let lower = cmd.to_lowercase();
                 if PAGES.contains(&lower.as_str()) {
                     self.page = lower;
@@ -643,14 +647,14 @@ impl Workspace {
         if post {
             self.issue = None;
             self.note = None;
-            if field(fields, "action") == "export" {
-                return Reply::Csv(csv(&self.tabs[self.current].data, &self.order()));
-            }
             if let Some(epoch) = fields.get("epoch")
                 && epoch.parse::<u64>() != Ok(self.epoch)
             {
                 self.issue = Some("This editor changed in another tab. The action was skipped. Check the current SQL before retrying.".into());
                 return Reply::Redirect;
+            }
+            if field(fields, "action") == "export" {
+                return Reply::Csv(csv(&self.tabs[self.current].data, &self.order()));
             }
             self.epoch = self.epoch.wrapping_add(1);
             if let Err(e) = self.action(db, admin, fields) {

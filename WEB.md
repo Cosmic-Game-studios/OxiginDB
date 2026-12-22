@@ -1,4 +1,4 @@
-# OxiginDB Web · v0.5.0 · Pre-Preview
+# OxiginDB Web · v0.6.0 · Pre-Preview
 
 Open the Windows executable to run a database and its browser interface on the same computer. Leave the console open while you work. Press **Ctrl+C** in that console to stop the server.
 
@@ -31,31 +31,54 @@ Choose **Visual editor**. On the sample database, select columns from **orders**
 2. Open **Vector search** to store a passage, JSON metadata and an embedding. Supply vectors from the same external model when searching. The results show cosine similarity and source metadata. [Vector guide](VECTOR.md).
 3. On Classic v1, review **Automatic indexing** under **Agents & API** to see how often a temporary index served a query. [Eligibility and memory limits](OPTIMIZE.md). Paged databases index primary keys automatically. Use `CREATE INDEX` for secondary disk indexes.
 
+## Keyboard shortcuts
+
+Choose **Quick command** in the header or press **Ctrl+K**. Search for a table, workspace page, open tab or action. Select with **↑** and **↓**, then press **Enter**. Try `orders` in the sample database. Entering a read-only SQL statement opens it in a new tab and runs it. Use **Esc** to close the menu.
+
+[![Searching for commands and tables in Web](docs/Web-commands.png)](docs/Web-commands.png)
+
+| Task | Shortcut |
+| --- | --- |
+| Open Quick command | Ctrl+K |
+| Run the full read-only batch from the editor | Ctrl+Enter |
+| Keep a SQL draft in this session | Ctrl+S in the editor |
+| Select a result cell | Ctrl+G |
+| Move in the current page | Arrow keys, Home and End |
+| Copy the selected value | Ctrl+C |
+| Inspect the selected row | Enter |
+| Apply a row filter | Enter in Filter rows |
+
+On macOS, use **⌘** in place of **Ctrl**. These shortcuts use a local browser script. If a browser reserves a shortcut, use the matching button. Basic navigation, queries, forms and CSV download work without JavaScript. Only display preferences such as row density go into tab storage. The server keeps SQL drafts in session memory.
+
 ## Work with your results
 
 [![Inspecting an order in OxiginDB Web](docs/Web-demo.png)](docs/Web-demo.png)
 
+- Type part of a name in **Find a table**. Press **Enter** to query the first matching table. Collapse the sidebar or the SQL editor to give the grid more space. Use **Compact rows** next to CSV for a denser view.
+- Click a cell and choose **Copy value** to copy the full, unformatted value. **Copy row** places the row on the clipboard as tab-separated text. Use **CSV** for the filtered result in its current sort order.
 - Select the arrow beside a table to see column names, data types and primary keys. Select its name to query it.
 - The editor keeps up to 1,000 rows per result, subject to a 2 MiB size estimate. Each `SELECT` can produce one extra row to detect truncation. **At least 1001 rows** means the total may be higher. Use `COUNT(*)` for an exact count or a stable `ORDER BY` with `LIMIT` and `OFFSET` to fetch another page.
 - Press Enter in **Filter rows** to filter the retained rows. Select a column heading to change the sort order. Each query tab keeps its own sort, filter, page and result view.
 - Select a **row number** to see untruncated values, types, empty strings and SQL nulls. Use the arrows in the detail pane to move between rows, including across page boundaries.
 - Drag the lower edge of the editor to resize it. Editor controls keep the current SQL when navigating inside the workspace. A notice identifies results from an earlier version of the draft. Reopen the last closed tab with the history icon next to **Help**. Restoring SQL never executes it.
-- Web tabs in the same browser profile share a session. An outdated editor form will show a warning and skip the action. Copy your SQL before switching databases, signing out or leaving the page.
+- Web tabs in the same browser profile share a session. An outdated editor form will show a warning and skip the action. Save important scripts outside Web before signing out or stopping the server.
 
 ## Create and switch databases
 
 ![Tables, connected database, storage and local files](docs/Databases.png)
 
-1. Sign in as Admin. Copy any SQL you want to keep. Switching databases resets the open query tabs and session history.
+1. Sign in as Admin. If browser scripts are disabled, use **Save draft** before creating another database.
 2. Click **New database** in the top bar. Enter a name such as `my_shop` without the extension.
 3. Choose a storage mode. **Paged** is selected by default. It reads pages from disk on demand. Set the page cache to 4, 8, 16, 32 or 64 MiB. The file remembers your choice, with 16 MiB as the default. **Classic v1** uses the original file format and loads all rows into memory when opened.
 4. Select **Create database**. OxiginDB creates a new, empty file and switches your session to it. An existing database is never overwritten. The sidebar and **Databases** page show the current mode and, for Paged, the configured cache size.
 5. In **Databases**, use **Create your first table** to build a table visually or **Import CSV** to load records into a new table. The SQL editor still offers a separate example.
 6. Click the current database name in the sidebar to switch back. Admins can reopen these databases after a server restart. Viewers remain on the startup database.
 
+**Session limits.** Each database can have 12 open SQL tabs of up to 128 KiB each. On a switch, Web keeps the tabs and last closed query of up to eight inactive databases, subject to a combined 4 MiB limit. It drops the oldest inactive drafts first. Reopening restores the selected tab without running it. Results, plans, filters and query history are cleared. Moving a database to Trash invalidates its saved tabs. Stop Web before replacing a database file externally.
+
 The page cache is one part of memory use. Query results, sorts, joins, analytics, imports and browser sessions can require additional memory. A row limit bounds the output of a query. Some operations still read more rows to compute that output.
 
-[![A new empty database with an editable first table example](docs/Web.png)](docs/Web.png)
+[![An empty Paged database and the first table form](docs/Web.png)](docs/Web.png)
 
 The default server keeps new databases in `Daten\Web.oxdb.databases\` beside the default file. With `--db PATH` the folder is `PATH.databases`. For example, `--db team.oxdb` keeps `my_shop` in `team.oxdb.databases\my_shop.oxdb`. Stop the server or switch every session away from a managed database before opening its file in Studio or the CLI. Keep this folder together with the startup file when moving your workspace.
 
@@ -69,6 +92,17 @@ The default server keeps new databases in `Daten\Web.oxdb.databases\` beside the
 4. Choose **Create table**, then **Schema** to inspect the result. **Visual editor** helps build a query. **Connect a coding agent** opens the key setup page for the active database.
 
 The form creates an empty table with one integer or text primary key. Use **Import CSV** for a separate, populated table or the SQL editor for larger schemas. The Databases overview counts user tables and rows. File size includes internal storage.
+
+### Add a row without SQL
+
+[![Adding a project in Data explorer](docs/Web-add-row.png)](docs/Web-add-row.png)
+
+1. Choose **Add first row** after creating the table, or open **Data explorer**, select a table and choose **Add row**. This action is available to Admins.
+2. Enter a unique `id`, for example `101`, and type `Field notes` in `name`. Leave an optional value blank for SQL `NULL`. Choose **Save empty text** to insert a zero-length string instead.
+3. Choose **Review row**. Check the database, table, column types and values. **Edit** returns to the form. **Insert row** writes one record. **Cancel** discards the draft.
+4. Choose **Query** to read the table. To add another record, return to **Data explorer**.
+
+This form supports up to 240 columns and 128 KiB of input per row. Finish or cancel a reviewed row before switching databases. Avoid changing or replacing a table during review. Web rechecks its columns and indexes before insertion, but a table recreated with the same definition can look identical.
 
 ### Migrate from a bundle, MySQL or PostgreSQL
 

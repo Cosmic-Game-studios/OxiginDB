@@ -286,7 +286,7 @@ fn preview_rolls_back_without_creating_a_runnable_history_item() {
 fn keyboard_table_search_and_result_filter() {
     let mut h = Harness::new();
     h.key(Modifiers::COMMAND, Key::B);
-    h.key(Modifiers::COMMAND, Key::K);
+    h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F);
     assert!(h.app.sidebar);
     h.frame(vec![Event::Text("KuN".into())]);
     assert_eq!(h.app.search, "KuN");
@@ -300,7 +300,7 @@ fn keyboard_table_search_and_result_filter() {
     h.key(Modifiers::NONE, Key::Escape);
     assert!(!h.tab().searching);
     assert_eq!(h.tab().order.len(), 24);
-    h.key(Modifiers::COMMAND, Key::K);
+    h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F);
     h.key(Modifiers::NONE, Key::Escape);
     assert!(h.app.search.is_empty());
     h.key(Modifiers::NONE, Key::F6);
@@ -310,6 +310,243 @@ fn keyboard_table_search_and_result_filter() {
     assert!(h.ctx.memory(|m| m.has_focus(Id::new(("code", h.tab().id)))));
     h.key(Modifiers::COMMAND, Key::W);
     assert_eq!(h.app.tabs.len(), 2);
+}
+
+#[test]
+fn palette_search_is_keyboard_driven_and_never_runs_the_editor() {
+    for lang in [Lang::En, Lang::De] {
+        let mut h = Harness::new();
+        h.app.set_language(lang);
+        h.key(Modifiers::COMMAND, Key::T);
+        let script = "DELETE FROM kunden WHERE id=1";
+        h.frame(vec![Event::Text(script.to_owned())]);
+        let before = h.app.log.len();
+        h.key(Modifiers::COMMAND, Key::K);
+        assert!(h.app.palette.is_some());
+        h.frame(vec![Event::Text("zzzz".into())]);
+        h.key(Modifiers::NONE, Key::Enter);
+        assert!(h.app.palette.is_some());
+        h.key(Modifiers::COMMAND, Key::Enter);
+        assert_eq!(h.app.log.len(), before);
+        assert!(h.app.pending.is_none());
+        h.key(Modifiers::NONE, Key::Escape);
+        assert!(h.app.palette.is_none());
+        assert_eq!(h.tab().text, script);
+        h.key(Modifiers::COMMAND, Key::K);
+        h.key(Modifiers::NONE, Key::Tab);
+        h.key(Modifiers::NONE, Key::Tab);
+        h.key(Modifiers::NONE, Key::ArrowDown);
+        h.key(Modifiers::NONE, Key::Enter);
+        h.wait();
+        assert_eq!(h.tab().title, "kunden");
+        assert_eq!(h.tab().order.len(), 24);
+        assert_eq!(h.app.tabs[2].text, script);
+        h.key(Modifiers::COMMAND, Key::K);
+        h.frame(vec![Event::Text("PoSiTiO".into())]);
+        h.key(Modifiers::NONE, Key::Enter);
+        h.wait();
+        assert_eq!(h.tab().title, "positionen");
+        h.key(Modifiers::COMMAND, Key::K);
+        h.key(Modifiers::SHIFT, Key::Tab);
+        h.key(Modifiers::NONE, Key::ArrowDown);
+        h.key(Modifiers::NONE, Key::Enter);
+        assert_eq!(h.app.active, 1);
+        assert_eq!(h.app.log.len(), before + 2);
+        assert!(h.app.pending.is_none());
+    }
+}
+
+#[test]
+fn grid_moves_copies_and_inspects_the_sorted_filtered_row() {
+    let mut h = Harness::new();
+    h.click(376., 419.);
+    assert_eq!(h.tab().order[0], 49);
+    h.key(Modifiers::COMMAND, Key::G);
+    assert_eq!(h.tab().grid.cell, Some((0, 0)));
+    h.key(Modifiers::NONE, Key::ArrowDown);
+    h.key(Modifiers::NONE, Key::ArrowRight);
+    assert_eq!(h.tab().grid.cell, Some((1, 1)));
+    let clipboard = |h: &mut Harness, event| {
+        let input = RawInput {
+            screen_rect: Some(rect(0., 0., 1320., 850.)),
+            events: vec![event],
+            ..Default::default()
+        };
+        h.ctx
+            .run(input, |ctx| h.app.show(ctx))
+            .platform_output
+            .commands
+            .into_iter()
+            .find_map(|c| match c {
+                OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            })
+    };
+    let cell = clipboard(&mut h, Event::Copy).unwrap();
+    let row = clipboard(
+        &mut h,
+        Event::Key {
+            key: Key::C,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+        },
+    )
+    .unwrap();
+    let q = h.tab().result.as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(cell, q.rows[48][1].to_string());
+    assert_eq!(row, results::copy_row(q, 48));
+    h.key(Modifiers::NONE, Key::Enter);
+    assert!(h.tab().grid.inspect);
+    h.key(Modifiers::NONE, Key::ArrowDown);
+    assert_eq!(h.tab().grid.cell, Some((2, 1)));
+    h.key(Modifiers::NONE, Key::Escape);
+    assert!(!h.tab().grid.inspect);
+    h.key(Modifiers::COMMAND, Key::End);
+    assert_eq!(h.tab().grid.cell, Some((49, 1)));
+    assert!(h.tab().grid.offset.y > 0.);
+    h.key(Modifiers::COMMAND, Key::F);
+    h.frame(vec![Event::Text("Hamburg".into())]);
+    assert!(h.tab().grid.cell.is_none());
+    assert!(h.tab().order.len() < 50);
+    h.key(Modifiers::COMMAND, Key::G);
+    h.key(Modifiers::NONE, Key::ArrowRight);
+    h.key(Modifiers::NONE, Key::ArrowRight);
+    assert_eq!(clipboard(&mut h, Event::Copy).as_deref(), Some("Hamburg"));
+    h.key(Modifiers::NONE, Key::Escape);
+    assert!(h.tab().grid.cell.is_none());
+}
+
+#[test]
+fn native_copy_shortcut_keeps_the_shift_modifier_and_tsv_escaping() {
+    let mut h = Harness::new();
+    let q = QueryResult {
+        columns: vec!["a".into(), "b".into(), "c".into()],
+        rows: vec![vec![
+            Value::Text("one\ttwo".into()),
+            Value::Null,
+            Value::Text("a\"b\nc".into()),
+        ]],
+        ..Default::default()
+    };
+    h.app.tabs[0].result = Some(Ok(q));
+    h.app.tabs[0].order = vec![0];
+    h.key(Modifiers::COMMAND, Key::G);
+    for inspect in [false, true] {
+        if inspect {
+            h.key(Modifiers::NONE, Key::Enter);
+        }
+        let input = RawInput {
+            modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+            screen_rect: Some(rect(0., 0., 1320., 850.)),
+            events: vec![Event::Copy],
+            ..Default::default()
+        };
+        let output = h.ctx.run(input, |ctx| h.app.show(ctx));
+        let text = output
+            .platform_output
+            .commands
+            .into_iter()
+            .find_map(|command| match command {
+                OutputCommand::CopyText(t) => Some(t),
+                _ => None,
+            });
+        assert_eq!(text.as_deref(), Some("\"one\ttwo\"\t\t\"a\"\"b\nc\""));
+    }
+}
+
+#[test]
+fn escape_returns_to_editor_and_palette_can_focus_results_or_filter() {
+    let mut h = Harness::new();
+    h.app.set_language(Lang::En);
+    h.key(Modifiers::COMMAND, Key::E);
+    h.key(Modifiers::COMMAND, Key::K);
+    h.key(Modifiers::NONE, Key::Escape);
+    assert!(h.ctx.memory(|m| m.has_focus(Id::new(("code", h.tab().id)))));
+    h.key(Modifiers::COMMAND, Key::K);
+    h.frame(vec![Event::Text("Navigate".into())]);
+    h.key(Modifiers::NONE, Key::Enter);
+    h.key(Modifiers::NONE, Key::ArrowDown);
+    assert_eq!(h.tab().grid.cell, Some((1, 0)));
+    h.key(Modifiers::COMMAND, Key::K);
+    h.frame(vec![Event::Text("filter".into())]);
+    h.key(Modifiers::NONE, Key::Enter);
+    h.frame(vec![Event::Text("Wien".into())]);
+    assert_eq!(h.tab().filter, "Wien");
+}
+
+#[test]
+fn recover_only_text_in_the_current_workspace() {
+    let mut h = Harness::new();
+    let script = "DELETE FROM kunden;  \n";
+    let mut tab = Tab::new(77, "draft", "");
+    tab.text = script.into();
+    tab.dirty = true;
+    h.app.remember_tab(tab);
+    let n = h.app.log.len();
+    h.key(Modifiers::COMMAND | Modifiers::SHIFT, Key::R);
+    assert_eq!(h.tab().text, script);
+    assert!(h.tab().dirty && h.tab().result.is_none());
+    assert!(h.app.pending.is_none());
+    assert_eq!(h.app.log.len(), n);
+    h.key(Modifiers::COMMAND, Key::PageDown);
+    assert_eq!(h.app.active, 0);
+    h.key(Modifiers::COMMAND, Key::PageUp);
+    assert_eq!(h.tab().text, script);
+    h.key(Modifiers::COMMAND, Key::PageDown);
+    h.key(Modifiers::COMMAND, Key::W);
+    assert_eq!(h.app.closed.len(), 1);
+    let dir = tempfile::tempdir().unwrap();
+    h.app
+        .switch_to(dir.path().join("fresh.oxdb"), Some(Storage::Paged))
+        .unwrap();
+    assert!(h.app.closed.is_empty());
+}
+
+#[test]
+fn palette_and_inspector_fit_small_and_large_windows() {
+    for lang in [Lang::En, Lang::De] {
+        let mut h = Harness::new();
+        h.app.set_language(lang);
+        h.key(Modifiers::COMMAND, Key::K);
+        for (w, height) in [(1320., 850.), (880., 590.)] {
+            h.labels_at(w, height);
+            let labels = h.labels_at(w, height);
+            for label in [
+                lang.text("Navigate", "Bewegen"),
+                lang.text("Actions", "Aktionen"),
+                lang.text("New query", "Neue Abfrage"),
+                "Ctrl+Shift+T"
+                    .replace("Ctrl", lang.text("Ctrl", "Strg"))
+                    .as_str(),
+            ] {
+                let area = labels.iter().rev().find(|(t, _)| t == label).unwrap().1;
+                assert!(
+                    rect(0., 0., w, height).contains_rect(area),
+                    "{label} {area:?}"
+                );
+            }
+        }
+        h.key(Modifiers::NONE, Key::Escape);
+        h.key(Modifiers::COMMAND, Key::G);
+        h.key(Modifiers::NONE, Key::Enter);
+        for (w, height) in [(1320., 850.), (880., 590.)] {
+            h.labels_at(w, height);
+            let labels = h.labels_at(w, height);
+            for label in [
+                lang.text("Row details", "Zeilendetails"),
+                lang.text("Copy row", "Zeile kopieren"),
+                "1 / 50",
+            ] {
+                let area = labels.iter().rev().find(|(t, _)| t == label).unwrap().1;
+                assert!(
+                    rect(0., 0., w, height).contains_rect(area),
+                    "{label} {area:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

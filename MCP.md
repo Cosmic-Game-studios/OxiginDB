@@ -1,4 +1,4 @@
-# OxiginMCP · v0.5.0 · Pre-Preview
+# OxiginMCP · v0.6.0 · Pre-Preview
 
 OxiginMCP connects a coding agent to the OxiginWeb database bound to its key. The agent starts a local Rust process over [MCP stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports). OxiginWeb owns the database file. Leave it running while the agent works.
 

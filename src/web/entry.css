@@ -1,0 +1,41 @@
+/* Add row, scoped to the Data explorer form. */
+.entry {max-width:860px;margin-inline:auto;overflow-wrap:anywhere;--inset:clamp(18px,3vw,32px)}
+.entry-head {padding:24px var(--inset) 21px}
+.entry-head p {font-size:13px;line-height:1.55}
+.entry-path,.entry-title,.entry ol,.entry li,.entry-label small,.entry-empty,.entry-actions {display:flex;align-items:center;gap:8px}
+.entry-path {font:13px var(--mono);color:var(--muted)}
+.entry-path .ic:first-child,.entry-path strong,.entry-label .ic {color:var(--accent)}
+.entry-path .ic:nth-of-type(2) {width:13px}
+.entry-title {justify-content:space-between;flex-wrap:wrap;margin:15px 0 7px;gap:12px}
+.entry-title h2 {font-size:23px;letter-spacing:-.6px}
+.entry ol {padding:0;margin:0;gap:16px;list-style:none}
+.entry li {color:var(--muted);font-size:13px;font-weight:600;gap:7px}
+.entry li span {display:grid;place-items:center;border:1px solid var(--line);border-radius:50%;font-size:12px;width:24px;height:24px}
+.entry li[aria-current] {color:var(--accent)}
+.entry li[aria-current] span {background:var(--wash);border-color:transparent}
+.entry-field {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);align-items:baseline;gap:18px;border-top:1px solid var(--line);padding:16px var(--inset)}
+.entry-label label,.entry-label strong {font-weight:620;font-size:14px}
+.entry-label small {margin-top:4px;color:var(--muted);font-size:12px;gap:5px;flex-wrap:wrap}
+.entry-label code {font-size:11.5px;background:var(--soft);border-radius:4px;padding:1px 5px;margin-right:3px}
+.entry-label .ic {width:14px;height:14px}
+.entry-control>input,.entry-control>textarea,.entry-control>select {display:block;width:100%;min-height:40px}
+.entry-control>textarea {resize:vertical;line-height:1.5}
+.entry-control>[aria-invalid] {border-color:#d94f52;box-shadow:0 0 0 3px #d94f521a}
+.entry-empty {font-size:12px;color:var(--muted);gap:7px;margin-top:8px;width:fit-content;cursor:pointer}
+.entry-empty input {accent-color:#008571;margin:0;width:15px;height:15px}
+.entry-value {font:14px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:plaintext}
+.entry-blank {color:var(--accent);background:var(--wash);font:600 12px/1.6 "Segoe UI",system-ui,sans-serif;padding:3px 8px;border-radius:5px}
+.entry-actions {border-top:1px solid var(--line);padding:18px var(--inset);background:var(--soft);border-radius:0 0 14px 14px;flex-wrap:wrap}
+@media(max-width:680px) {
+  .entry-head {padding-block:18px 16px}
+  .entry-title {align-items:start;flex-direction:column;gap:9px}
+  .entry-field {grid-template-columns:minmax(0,1fr);gap:8px;padding-block:14px}
+  .entry-label {display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px}
+  .entry-label small {margin:0}
+  .entry-control>input,.entry-control>textarea,.entry-control>select {font-size:16px}
+  .entry-actions {gap:6px;padding:14px 12px}
+  .entry-actions .btn {padding:0 10px;height:40px}
+}
+@media(max-width:400px) {
+  .entry-actions .btn:not(.primary) .ic {display:none}
+}

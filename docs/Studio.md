@@ -4,6 +4,18 @@ Studio is the native desktop SQL editor for OxiginDB. Open `OxiginStudio.exe` fr
 
 [![Studio showing the Orders query, table explorer and results](Studio.png)](Studio.png)
 
+## Find an action, table or open tab
+
+Press **Ctrl+K** or select **Commands** in the top bar. Type a name, move with **↑** and **↓**, then press **Enter**. Use **Tab** or **Shift+Tab** to change categories. **Esc** returns to the previous control.
+
+[![Studio command search with matching actions, tables and open tabs](Studio-commands.png)](Studio-commands.png)
+
+Try typing `kunden` in the sample database. Choosing a table previews up to 250 rows. Choosing an open tab switches to it and leaves its SQL untouched. The palette has no command to run an editor script. Press **F1** for an overview of shortcuts.
+
+### Recover a closed query
+
+**Ctrl+Shift+R** reopens the most recently closed script in a fresh tab without executing it. Unsaved text keeps its unsaved indicator. Studio keeps up to eight nonempty scripts in memory, with a combined limit of 4 MiB. Larger scripts skip recovery. Closing Studio or switching databases clears this list. Save important work with **Ctrl+S**.
+
 ## Build a query visually
 
 ![Studio query builder with two conditions and generated SQL](Studio-builder.png)
@@ -31,11 +43,21 @@ For a second example, open **Revenue by city**. The query adds up paid and shipp
 
 ## Inspect and export results
 
-- **Explorer** — Press **Ctrl+K**, type part of a table name and press **Enter** to open the first match. A table preview shows up to 250 rows. Expand the arrow to inspect columns. Click a column name to copy its quoted SQL identifier.
+- **Explorer** — Press **Ctrl+Shift+F**, type part of a table name and press **Enter** to open the first match. Expand the arrow to inspect columns. Click a column name to copy its quoted SQL identifier.
 - **Results** — Click a header to cycle through ascending, descending and original order. Click a cell to copy its value. **Ctrl+F** filters the returned rows and shows the matching count. **Esc** clears the active search and returns to the editor.
 - **Chart** — Studio plots up to ten rows in the current sort and filter order. Drag the divider upward to make room.
 - **CSV** — Export the filtered result in its current order, including rows beyond the chart. Both `NULL` and empty strings produce empty fields.
 - **Explain** — Select a single `SELECT` statement to inspect its plan. **History** keeps up to 80 recent runs. Click one to reopen its SQL in a new tab.
+
+### Read one row at a time
+
+Press **Ctrl+G** to select a cell. Use the arrow keys to move, **Page Up** or **Page Down** to move a screenful and **Ctrl+Home** or **Ctrl+End** for the first or last row. **Home** and **End** move to the first and last column. A click on a cell also copies its value.
+
+Click a row number or press **Enter** on a selected cell to open **Row details**. Use **↑** and **↓** to browse the current sort and filter order. Long text previews end after 4,096 characters. The copy button beside a field copies its complete value. **Esc** returns to the selected cell.
+
+[![Inspecting an order in Studio](Studio-row.png)](Studio-row.png)
+
+**Ctrl+C** copies the selected value. **Ctrl+Shift+C** copies the row as tab-separated text without headers. Null fields are empty in a copied row. The copy icon in the results toolbar copies the entire filtered table with headers.
 
 ## Create your own database
 
@@ -104,8 +126,14 @@ Choose **Yes** at the restore prompt to undo immediately. Later, move the file b
 | New query | **Ctrl+T** |
 | Query builder | **Ctrl+J** |
 | Close current tab | **Ctrl+W** |
-| Find a table and open the first match | **Ctrl+K**, then **Enter** |
+| Find actions, tables and tabs | **Ctrl+K** |
+| Switch to previous or next tab | **Ctrl+Page Up** or **Ctrl+Page Down** |
+| Reopen the last closed script | **Ctrl+Shift+R** |
+| Filter tables in Explorer | **Ctrl+Shift+F** |
 | Filter results | **Ctrl+F** |
+| Select a result cell | **Ctrl+G** |
+| Open row details | **Enter** with a cell selected |
+| Copy the selected value or row | **Ctrl+C** or **Ctrl+Shift+C** |
 | Clear active search and return to SQL | **Esc** |
 | Focus the SQL editor | **Ctrl+E** |
 | Expand or restore results | **F6** |

@@ -243,6 +243,124 @@ fn sql_drafts_survive_tab_switches_without_executing_or_leaking_to_another_sessi
 }
 
 #[test]
+fn returning_to_a_database_restores_only_sql_tabs_and_the_last_closed_draft() {
+    let db = Database::memory();
+    super::seed(&db).unwrap();
+    let second = Database::memory();
+    let mut s = Session::new(&db, true);
+    s.state.catalog("Daily reports".into(), vec![]);
+    s.html("");
+    assert_eq!(s.state.tabs.len(), 2);
+    assert!(s.state.tabs[0].executed);
+    s.post("new", &[]).unwrap();
+    s.post("close", &[("sql", "closed draft")]).unwrap();
+    s.post("table", &[("name", "customers")]).unwrap();
+    let fields = Fields::from([
+        ("epoch".into(), s.state.epoch.to_string()),
+        ("sql".into(), "DROP TABLE orders;\r\n-- </textarea>".into()),
+    ]);
+    s.state.before_switch(&fields).unwrap();
+    s.state.reset_for_database("Other", true, None);
+    s.db = &second;
+    s.html("");
+    assert!(s.state.closed.is_none());
+    assert_eq!(s.state.tabs.len(), 1);
+    s.post("draft", &[("sql", "Other session text")]).unwrap();
+    s.state.reset_for_database("Daily reports", false, None);
+    s.db = &db;
+    let page = s.html("");
+    assert!(page.contains("Restored 2 SQL tabs"));
+    assert!(page.contains("DROP TABLE orders;") && page.contains("&lt;/textarea&gt;"));
+    assert!(!page.contains("Other session text"));
+    assert_eq!(s.state.table, "customers");
+    assert_eq!(s.state.tabs.len(), 2);
+    assert_eq!(s.state.current, 1);
+    assert_eq!(s.state.tabs[1].sql, "DROP TABLE orders;\n-- </textarea>");
+    assert!(
+        s.state
+            .tabs
+            .iter()
+            .all(|t| !t.executed && t.data.rows.is_empty() && t.plan.is_none())
+    );
+    assert!(s.state.history.is_empty() && s.state.issue.is_none());
+    assert!(
+        db.schema()
+            .unwrap()
+            .tables
+            .iter()
+            .any(|t| t.name == "orders")
+    );
+    s.post("undo_close", &[]).unwrap();
+    assert_eq!(s.state.tabs[2].sql, "closed draft");
+    s.state.reset_for_database("Other", false, None);
+    s.db = &second;
+    assert!(s.html("").contains("Other session text"));
+    assert!(s.state.history.is_empty() && !s.state.tabs[0].executed);
+}
+
+#[test]
+fn switching_validates_editor_version_and_normalized_utf8_bytes_before_any_change() {
+    let db = Database::memory();
+    let mut s = Session::new(&db, true);
+    s.html("");
+    let mut fields = Fields::from([("sql".into(), "é\r\n".repeat(43_690) + "ab")]);
+    assert!(s.state.before_switch(&fields).is_err());
+    fields.insert("epoch".into(), s.state.epoch.to_string());
+    s.state.before_switch(&fields).unwrap();
+    let expected = "é\n".repeat(43_690) + "ab";
+    assert_eq!(s.state.tabs[0].sql, expected);
+    fields.insert("sql".into(), "stale overwrite".into());
+    assert!(s.state.before_switch(&fields).is_err());
+    fields.insert("epoch".into(), s.state.epoch.to_string());
+    fields.insert("sql".into(), format!("{expected}c"));
+    assert!(
+        s.state
+            .before_switch(&fields)
+            .unwrap_err()
+            .contains("128 KiB")
+    );
+    assert_eq!(s.state.tabs[0].sql, expected);
+    assert!(s.post("command", &[("command", &fields["sql"])]).is_err());
+    s.state.reset_for_database("Other", true, None);
+    s.state.reset_for_database("Main", false, None);
+    assert_eq!(s.state.tabs[0].sql, expected);
+}
+
+#[test]
+fn inactive_draft_eviction_limits_database_count_and_bytes_in_lru_order() {
+    let db = Database::memory();
+    let mut s = Session::new(&db, true);
+    for i in 0..9 {
+        s.post("draft", &[("sql", &format!("draft {i}"))]).unwrap();
+        s.state
+            .reset_for_database(&format!("db{}", i + 1), false, None);
+    }
+    assert!(s.state.note.as_ref().unwrap().contains("oldest inactive"));
+    s.post("draft", &[("sql", "draft 9")]).unwrap();
+    s.state.reset_for_database("db1", false, None);
+    assert_eq!(s.state.tabs[0].sql, "draft 1");
+    s.state.reset_for_database("Main", false, None);
+    assert!(!s.state.drafts.restored);
+    s.state.reset_for_database("db1", false, None);
+    assert_eq!(s.state.tabs[0].sql, "draft 1");
+    let mut s = Session::new(&db, true);
+    let text = "ö".repeat(64 * 1024);
+    for i in 1..=3 {
+        for _ in 0..11 {
+            s.post("new", &[("sql", &text)]).unwrap();
+        }
+        s.post("draft", &[("sql", &text)]).unwrap();
+        s.state.reset_for_database(&format!("wide{i}"), false, None);
+    }
+    assert!(s.state.note.as_ref().unwrap().contains("oldest inactive"));
+    s.state.reset_for_database("Main", false, None);
+    assert!(!s.state.drafts.restored);
+    s.state.reset_for_database("wide1", false, None);
+    assert_eq!(s.state.tabs.len(), 12);
+    assert!(s.state.tabs.iter().all(|t| t.sql == text));
+}
+
+#[test]
 fn viewer_cannot_change_documents_keys_or_import_data() {
     let db = Database::memory();
     db.kv_set("k", "original", None).unwrap();
@@ -545,4 +663,58 @@ fn similar_table_names_do_not_trigger_incompatible_demo_queries() {
         )
         .unwrap();
     assert_eq!(session.state.tabs[0].sql, "SELECT sku FROM orders");
+}
+
+#[test]
+fn export_rejects_an_outdated_form_before_reading_other_results() {
+    let db = Database::memory();
+    db.execute("CREATE TABLE t(id INT); INSERT INTO t VALUES (1),(2)")
+        .unwrap();
+    let mut s = Session::new(&db, false);
+    s.html("");
+    s.post("run", &[("sql", "SELECT id FROM t WHERE id = 1")])
+        .unwrap();
+    let old = s.state.epoch.to_string();
+    let page = s.html("");
+    assert!(page.contains(&format!(
+        r#"name="action" value="export"><input type="hidden" name="epoch" value="{old}""#
+    )));
+    s.post("run", &[("sql", "SELECT id FROM t WHERE id = 2")])
+        .unwrap();
+    assert!(
+        s.post("export", &[("epoch", &old)])
+            .unwrap_err()
+            .contains("skipped")
+    );
+    let now = s.state.epoch.to_string();
+    let Reply::Csv(rows) = s.submit("export", &[("epoch", &now)]) else {
+        panic!("expected CSV")
+    };
+    assert!(rows.contains("\"2\"") && !rows.contains("\"1\""));
+}
+
+#[test]
+fn grid_copies_full_unformatted_values_and_never_renders_data_as_html() {
+    let db = Database::memory();
+    db.execute("CREATE TABLE t(id INT, name TEXT, amount REAL)")
+        .unwrap();
+    let payload = format!("{}'\"</textarea><script>1</script>\r\n", "𝄞".repeat(501));
+    db.execute(&format!(
+        "INSERT INTO t VALUES (42,'{}',12.345)",
+        payload.replace('\'', "''")
+    ))
+    .unwrap();
+    let mut s = Session::new(&db, true);
+    s.html("");
+    s.post("run", &[("sql", "SELECT * FROM t")]).unwrap();
+    let page = s.html("");
+    let raw = super::view::h(&serde_json::to_string(&payload).unwrap());
+    assert!(page.contains(&format!(r#"data-raw="{raw}""#)));
+    assert!(page.contains(r#"title="12.345""#) && !page.contains("<script>1"));
+    assert!(page.contains(r#"<script defer src="/ui.js"></script>"#));
+    assert!(
+        page.find(r#"value="auto""#).unwrap() < page.find(r#"value="page:databases""#).unwrap()
+    );
+    let dialogs = page.find(r#"id="db-new""#).unwrap();
+    assert!(dialogs < page.find("<aside").unwrap());
 }

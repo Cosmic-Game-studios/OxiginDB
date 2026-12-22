@@ -52,6 +52,22 @@ pub struct Catalog {
     pub primary: String,
     folder: PathBuf,
     active: Mutex<HashMap<String, Handle>>,
+    // Opaque identities only. SQL text lives entirely in individual sessions.
+    generations: Mutex<HashMap<String, Weak<FileIdentity>>>,
+}
+
+#[derive(PartialEq)]
+struct FileIdentity {
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    device_inode: (u64, u64),
+}
+
+pub struct Generation(Arc<FileIdentity>);
+impl PartialEq for Generation {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 fn validate(name: &str) -> Result<(), String> {
@@ -161,7 +177,42 @@ impl Catalog {
             primary,
             folder: PathBuf::from(folder),
             active: Mutex::new(HashMap::new()),
+            generations: Mutex::new(HashMap::new()),
         }
+    }
+
+    // The caller holds a live managed database handle, excluding any move.
+    // Retain identity across clean close/reopen without pinning a database.
+    pub fn generation(&self, name: &str) -> Generation {
+        let metadata = regular(&self.folder.join(format!("{name}.oxdb"))).ok();
+        let stamp = FileIdentity {
+            created: metadata.as_ref().and_then(|m| m.created().ok()),
+            #[cfg(unix)]
+            device_inode: {
+                use std::os::unix::fs::MetadataExt;
+                metadata.as_ref().map_or((0, 0), |m| (m.dev(), m.ino()))
+            },
+        };
+        if metadata.is_none() || (!cfg!(unix) && stamp.created.is_none()) {
+            return Generation(Arc::new(stamp));
+        }
+        let mut ids = self.generations.lock().unwrap_or_else(|e| e.into_inner());
+        ids.retain(|_, id| id.strong_count() > 0);
+        if let Some(id) = ids.get(name).and_then(Weak::upgrade)
+            && *id == stamp
+        {
+            return Generation(id);
+        }
+        let id = Arc::new(stamp);
+        ids.insert(name.to_owned(), Arc::downgrade(&id));
+        Generation(id)
+    }
+
+    fn invalidate(&self, name: &str) {
+        self.generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
     }
 
     pub fn names(&self) -> Result<Vec<String>, String> {
@@ -251,6 +302,7 @@ impl Catalog {
             let mut handles = self.handles()?;
             self.available(&key, &handles)?;
             self.ensure_folder()?;
+            self.invalidate(name);
             handles.insert(key, Handle::Copying(Arc::downgrade(&lease)));
         }
         copy(&self.folder.join(format!("{name}.oxdb")))
@@ -283,6 +335,9 @@ impl Catalog {
             Selection::CreatePaged(mib) => Database::create_paged(&path, mib * MIB)?,
             Selection::Open => Database::open_existing(&path)?,
         });
+        if selection != Selection::Open {
+            self.invalidate(name);
+        }
         handles.insert(key, Handle::Open(Arc::downgrade(&db)));
         Ok(db)
     }
@@ -347,7 +402,9 @@ impl Catalog {
         #[cfg(windows)]
         {
             move_windows::move_exclusive(&source, &destination, file)
-                .map_err(|e| format!("Cannot move database ({e})."))
+                .map_err(|e| format!("Cannot move database ({e})."))?;
+            self.invalidate(name);
+            Ok(())
         }
         #[cfg(not(windows))]
         {
@@ -367,6 +424,7 @@ impl Catalog {
             fs::remove_file(&source).map_err(|e| {
                 format!("The destination was linked but the original name could not be removed. Both links retained ({e}).")
             })?;
+            self.invalidate(name);
             #[cfg(unix)]
             fs::File::open(from)
                 .and_then(|d| d.sync_all())

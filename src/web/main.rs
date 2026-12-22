@@ -174,13 +174,15 @@ impl Server {
             )
                 .into_response();
         }
+        let mut workspace = Workspace::new();
+        workspace.catalog(self.catalog.primary.clone(), Vec::new());
         let session = Arc::new(Session {
             admin,
             state: Mutex::new(Active {
                 db: self.db.clone(),
                 name: self.catalog.primary.clone(),
                 csrf,
-                workspace: Workspace::new(),
+                workspace,
             }),
         });
         sessions.insert(id.clone(), (now + IDLE, session));
@@ -388,8 +390,9 @@ impl Active {
         self.name = name.into();
         // A form from another tab must never be applied to this database.
         self.csrf = next;
+        let generation = (name != app.catalog.primary).then(|| app.catalog.generation(name));
         self.workspace
-            .reset_for_database(name, selection != Selection::Open);
+            .reset_for_database(name, selection != Selection::Open, generation);
         Ok(())
     }
 }
@@ -461,14 +464,26 @@ async fn handle(
                             .recycle(name, action == "database_restore")
                             .map(|()| None),
                     };
+                    if action == "database_trash" && result.is_ok() {
+                        state.workspace.forget_database(name);
+                    }
                     state.workspace.managed(action, result);
                     return Some(Ok(Reply::Redirect));
                 }
-                Some(action @ ("database_create" | "database_open")) => {
+                Some(action)
+                    if matches!(action, "database_create" | "database_open")
+                        || action.starts_with("database_open:") =>
+                {
                     if !session.admin {
                         return Some(Err(StatusCode::FORBIDDEN.into_response()));
                     }
-                    let name = fields.get("database").map_or("", String::as_str);
+                    if let Err(e) = state.workspace.before_switch(&fields) {
+                        state.workspace.report_error(e);
+                        return Some(Ok(Reply::Redirect));
+                    }
+                    let (action, name) = action
+                        .split_once(':')
+                        .unwrap_or((action, fields.get("database").map_or("", String::as_str)));
                     let selection = match (action, fields.get("storage").map(String::as_str)) {
                         ("database_open", _) => Selection::Open,
                         (_, Some("paged")) => {
@@ -1100,6 +1115,69 @@ mod tests {
         assert!(db.is_paged());
         assert_eq!(db.schema().unwrap().tables[0].rows, 2);
         assert!(app.catalog.check_new("PEOPLE").is_err());
+    }
+
+    #[tokio::test]
+    async fn database_switch_scopes_unsent_sql_to_session_and_catalog_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = start_with_path(&dir.path().join("Daily reports.oxdb")).await;
+        app.db.execute("CREATE TABLE startup (n INT)").unwrap();
+        let first = send(&app, "/bootstrap/once", "", None).await;
+        let second = send(&app, "/login", "", Some(&format!("token={}", app.admin))).await;
+        let (a, b) = (cookie(&first), cookie(&second));
+        let post = |id: &str, action: &str| {
+            let csrf = session(&app, id).state.lock().unwrap().csrf.clone();
+            format!("csrf={csrf}&action={action}")
+        };
+        send(&app, "/", a, None).await;
+        let stale = post(a, "database_create&database=Other&epoch=1&sql=stale");
+        send(&app, "/", a, Some(&stale)).await;
+        assert!(app.catalog.names().unwrap().is_empty());
+        let create = post(
+            a,
+            "database_create&database=Other&epoch=0&sql=startup_draft",
+        );
+        send(&app, "/", a, Some(&create)).await;
+        assert!(
+            !send(&app, "/?page=sql", a, None)
+                .await
+                .contains("startup_draft")
+        );
+        assert!(
+            send(&app, "/", a, Some(&stale))
+                .await
+                .starts_with("HTTP/1.1 403")
+        );
+        send(&app, "/", a, Some(&post(a, "draft&sql=other_draft"))).await;
+        let startup = "database_open%3ADaily+reports";
+        send(&app, "/", a, Some(&post(a, startup))).await;
+        let page = send(&app, "/", a, None).await;
+        assert!(page.contains("startup_draft") && !page.contains("other_draft"));
+        let other = "database_open%3AOther";
+        send(&app, "/", a, Some(&post(a, other))).await;
+        assert!(send(&app, "/", a, None).await.contains("other_draft"));
+        send(&app, "/", a, Some(&post(a, startup))).await;
+        send(&app, "/", b, Some(&post(b, other))).await;
+        assert!(
+            !send(&app, "/?page=sql", b, None)
+                .await
+                .contains("other_draft")
+        );
+        send(&app, "/", b, Some(&post(b, startup))).await;
+        for action in [
+            "database_trash&database=Other&confirm=Other",
+            "database_restore&database=Other",
+        ] {
+            send(&app, "/", b, Some(&post(b, action))).await;
+        }
+        // Session A never saw the database disappear from the catalog.
+        send(&app, "/", a, Some(&post(a, other))).await;
+        assert_eq!(session(&app, a).state.lock().unwrap().name, "Other");
+        assert!(
+            !send(&app, "/?page=sql", a, None)
+                .await
+                .contains("other_draft")
+        );
     }
 
     #[tokio::test]

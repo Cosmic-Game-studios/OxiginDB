@@ -8,7 +8,7 @@ fn brand() -> String {
     )
 }
 
-fn database_switcher(ws: &Workspace, db: &Database, admin: bool, token: &str) -> String {
+fn database_switcher(ws: &Workspace, db: &Database, admin: bool, token: &str) -> (String, String) {
     let name = h(&ws.db_name);
     let storage = storage_label(db);
     let status = format!(
@@ -16,7 +16,10 @@ fn database_switcher(ws: &Workspace, db: &Database, admin: bool, token: &str) ->
         icon("database")
     );
     if !admin {
-        return format!(r#"<div class="connection">{status}</div>"#);
+        return (
+            format!(r#"<div class="connection">{status}</div>"#),
+            String::new(),
+        );
     }
     let manage = if ws.page == SQL {
         r#"<button class="btn" form="sql" name="action" value="page:databases">Manage databases</button>"#
@@ -32,6 +35,14 @@ fn database_switcher(ws: &Workspace, db: &Database, admin: bool, token: &str) ->
                 icon("database"),
                 icon("check")
             );
+        } else if ws.page == SQL {
+            list.push_str(&sql_button(
+                &format!("database_open:{db}"),
+                "db-option",
+                "database",
+                &format!("Switch to {db}"),
+                db,
+            ));
         } else {
             list.push_str(&button(
                 token,
@@ -44,12 +55,15 @@ fn database_switcher(ws: &Workspace, db: &Database, admin: bool, token: &str) ->
             ));
         }
     }
-    format!(
-        r#"<button class="connection" title="Switch database" popovertarget="db-switch">{status}{}</button>
-<div popover id="db-switch" class="db-modal">
+    let toggle = format!(
+        r#"<button class="connection" title="Switch database" popovertarget="db-switch">{status}{}</button>"#,
+        icon("next")
+    );
+    let dialogs = format!(
+        r#"<div popover id="db-switch" class="db-modal">
     <div class="pal-title">Switch database<button class="icon-btn" aria-label="Close" popovertarget="db-switch">{}</button></div>
     <div class="db-options">{list}</div>
-    <p>Switching closes your current query tabs and resets session history. Copy any SQL you want to keep first.</p>
+    <p>Recent SQL tabs stay in this session. Switching clears results and history.</p>
     <button class="btn primary" popovertarget="db-new">{} New database</button>
     {manage}
 </div>
@@ -68,17 +82,17 @@ fn database_switcher(ws: &Workspace, db: &Database, admin: bool, token: &str) ->
         </label>
     </fieldset>
     <label class="db-cache">Page cache<select name="cache"><option value="4">4 MiB</option><option value="8">8 MiB</option><option selected value="{PAGED_CACHE_MIB}">{PAGED_CACHE_MIB} MiB · Default</option><option value="32">32 MiB</option><option value="64">64 MiB</option></select></label>
-    <p>Creating a database closes your tabs in <strong>{name}</strong>. Copy any unsaved SQL first.</p>
+    <p>You can return to recent tabs in <strong>{name}</strong> during this session. <noscript>Save your draft before creating a database.</noscript></p>
     <div class="row"><button type="button" class="btn" popovertarget="db-new">Cancel</button><button type="submit" class="btn primary">Create database</button></div>
     </form>
 </div>"#,
-        icon("next"),
         icon("close"),
         icon("plus"),
         icon("database"),
         icon("close"),
         form(token, "database_create")
-    )
+    );
+    (toggle, dialogs)
 }
 const MARK: &str = r##"<svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><path fill="#8cfadb" d="M16 0 30 8 23 12 16 8 9 12 2 8Z"/><path fill="#25bda1" d="M2 10 9 14 9 20 16 24 16 32 2 24Z"/><path fill="#51e4bd" d="M30 10 30 24 16 32 16 24 23 20 23 14Z"/></svg>"##;
 const NAMES: [&str; 11] = [
@@ -130,6 +144,10 @@ pub(super) fn icon(id: &str) -> String {
         "help" => {
             "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M9 9a3 3 0 1 1 5 2c-1 1-2 1-2 3M12 17v.2"
         }
+        "sidebar" => "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2M9 4v16",
+        "copy" => "M9 9h12v12H9zM5 15H3V3h12v2",
+        "density" => "M3 5h18M3 10h18M3 15h18M3 20h18",
+        "up" => "m6 15 6-6 6 6",
         "plus" => "M5 12h14 M12 5v14",
         "transfer" => "M3 7h17m-5-5 5 5-5 5M21 17H4m5 5-5-5 5-5",
         "trash" => "M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15M10 10v7m4-7v7",
@@ -215,18 +233,25 @@ pub fn render(ws: &Workspace, db: &Database, admin: bool, csrf: &str) -> String 
     };
     let title = NAMES[PAGES.iter().position(|p| *p == ws.page).unwrap_or(0)];
     let token = hidden("csrf", csrf);
-    let mut out = format!(
-        r#"{HEAD}{title} · OxiginDB {RELEASE}</title></head><body class="{}"><input id="nav" type="checkbox" hidden><label class="shade" for="nav"></label><aside>{}{}<nav><h4>Workspace</h4>"#,
-        if ws.dark { "dark" } else { "light" },
-        brand(),
-        database_switcher(ws, db, admin, &token)
-    );
     let editing = ws.page == SQL;
-    if editing {
-        // Make Enter in the row filter submit that filter instead of the first navigation button.
-        out.push_str(r#"<button hidden style="display:none" type="submit" form="sql" name="action" value="auto"></button>"#);
-    }
+    let (connection, dialogs) = database_switcher(ws, db, admin, &token);
+    // The first submit control in document order is the default for Enter.
+    let default_action = if editing {
+        r#"<button hidden style="display:none" type="submit" form="sql" name="action" value="auto"></button>"#
+    } else {
+        ""
+    };
+    let mut out = format!(
+        r#"{HEAD}{title} · OxiginDB {RELEASE}</title><script defer src="/ui.js"></script></head><body class="{}">{default_action}{dialogs}<input id="nav" type="checkbox" aria-label="Toggle workspace menu"><label class="shade" for="nav"></label><aside id="sidebar">{}{connection}<nav aria-label="Workspace"><h4>Workspace</h4>"#,
+        if ws.dark { "dark" } else { "light" },
+        brand()
+    );
     for (p, name) in PAGES.iter().zip(NAMES) {
+        if *p == "documents" {
+            out.push_str("<h4>Data stores</h4>");
+        } else if *p == "agents" {
+            out.push_str("<h4>Manage</h4>");
+        }
         let current = if ws.page == *p {
             r#" class="current" aria-current="page""#
         } else {
@@ -246,11 +271,18 @@ pub fn render(ws: &Workspace, db: &Database, admin: bool, csrf: &str) -> String 
             );
         }
     }
+    let tables = visible(&schema).count();
     let _ = write!(
         out,
-        r#"<div class="rule"></div><h4>Tables <span>{}</span></h4>"#,
-        visible(&schema).count()
+        r#"<div class="rule"></div><h4>Tables <span>{tables}</span></h4>"#
     );
+    if tables > 0 {
+        let _ = write!(
+            out,
+            r#"<label class="table-search enhanced">{}<input type="search" placeholder="Find a table" aria-label="Find a table" autocomplete="off"></label>"#,
+            icon("search")
+        );
+    }
     let mut options = String::new();
     for t in visible(&schema) {
         let name = h(&t.name);
@@ -293,9 +325,10 @@ pub fn render(ws: &Workspace, db: &Database, admin: bool, csrf: &str) -> String 
         out.push_str("</div></div>");
         let _ = write!(options, r#"<option value="{name}"></option>"#);
     }
-    if visible(&schema).next().is_none() {
+    if tables == 0 {
         out.push_str(r#"<p class="empty-tables">No tables yet</p>"#);
     }
+    out.push_str(r#"<p id="no-tables" class="empty-tables" hidden>No matching tables</p>"#);
     let theme = if ws.dark { "sun" } else { "moon" };
     let (cmd_form, cmd_end) = if editing {
         (
@@ -318,22 +351,34 @@ pub fn render(ws: &Workspace, db: &Database, admin: bool, csrf: &str) -> String 
     }
     let create = if admin {
         format!(
-            r#"<button class="btn primary db-new" popovertarget="db-new" title="New database">{} <span>New database</span></button>"#,
+            r#"<button class="btn primary db-new" aria-label="New database" popovertarget="db-new" title="New database">{} <span>New database</span></button>"#,
             icon("plus")
         )
     } else {
         String::new()
     };
+    let sidebar = icon("sidebar");
+    let db_label = if admin {
+        format!(
+            r#"<button class="crumb" popovertarget="db-switch" title="Switch database"><span>{}</span>{}</button>"#,
+            h(&ws.db_name),
+            icon("next")
+        )
+    } else {
+        format!(
+            r#"<span class="crumb"><span>{}</span>{}</span>"#,
+            h(&ws.db_name),
+            icon("next")
+        )
+    };
     let role = if admin { "Admin" } else { "Viewer" };
     let _ = write!(
         out,
-        r#"</nav><footer><div class="avatar">{}</div><div><b>Local {role}</b><small>{}</small></div>{}</footer></aside><div class="shell"><header><label class="mobile icon-btn" title="Workspace menu" for="nav">{}</label><span class="crumb">{} {}</span><h1>{title}</h1><div class="fill"></div>{create}<button accesskey="k" popovertarget="palette" class="command" title="Command menu (Alt+K)">{}<span>Quick command</span><kbd>Alt K</kbd></button>{}</header><div popover id="palette"><div class="pal-title">{} Quick command<button class="icon-btn" popovertarget="palette">{}</button></div>{cmd_form} autofocus name="command" list="commands" placeholder="Table, page or SELECT query…" autocomplete="off"><datalist id="commands">{options}</datalist>{cmd_end}<p>Open a table by name, type <code>new</code> for a query tab or run a read-only SQL statement.</p></div><main>"#,
+        r#"</nav><footer><div class="avatar">{}</div><div><b>Local {role}</b><small>{}</small></div>{}</footer></aside><div class="shell"><header><label class="mobile icon-btn" title="Workspace menu" for="nav">{}</label><button class="sidebar-button enhanced icon-btn" aria-controls="sidebar" aria-expanded="true" aria-label="Toggle sidebar" title="Toggle sidebar">{sidebar}</button><div class="location">{db_label}<h1>{title}</h1></div><div class="fill"></div><button accesskey="k" popovertarget="palette" class="command" aria-label="Quick command" title="Quick command (Alt+K)">{}<span>Quick command</span><kbd>Alt K</kbd></button>{create}{}</header><div popover id="palette" aria-label="Quick command"><div class="pal-title">{} Quick command<button class="icon-btn" aria-label="Close quick command" popovertarget="palette">{}</button></div>{cmd_form} autofocus aria-label="Search commands" name="command" list="commands" placeholder="Table, page or SELECT query…" autocomplete="off"><datalist id="commands">{options}</datalist>{cmd_end}<div id="matches" role="listbox" aria-label="Commands" class="enhanced"></div><div class="command-help enhanced"><span><kbd>↑</kbd> <kbd>↓</kbd> Navigate</span><span><kbd>Enter</kbd> Open</span><span><kbd>Esc</kbd> Close</span></div><p>Open a table by name, type <code>new</code> for a query tab or run a read-only SQL statement.</p></div><main>"#,
         if admin { "A" } else { "V" },
         if admin { "Read & write" } else { "Read only" },
         button(&token, "logout", &[], "icon-btn", "logout", "Sign out", ""),
         icon("menu"),
-        h(&ws.db_name),
-        icon("next"),
         icon("search"),
         toggle,
         icon("spark"),
@@ -356,14 +401,14 @@ pub fn render(ws: &Workspace, db: &Database, admin: bool, csrf: &str) -> String 
         "agents" | "vectors" => integrations::render(ws, db, admin, &token),
         "analytics" => profile::render(ws, db, &schema, csrf),
         "documents" | "keys" => stores::render(ws, db, admin, csrf),
-        "explorer" => explorer(ws, &schema, &token),
+        "explorer" => explorer(ws, &schema, &token, admin),
         "history" => history(ws, &token),
         "import" => import(ws, admin, &token),
         _ => editor(ws, admin, &token),
     });
     let _ = write!(
         out,
-        r#"</main><div class="footnote"><i></i> Local engine<span>·</span><span>{} tables</span><span>·</span><span>{:.1} KiB</span><div class="fill"></div>OxiginDB {}</div></div></body></html>"#,
+        r#"</main><div class="footnote"><i></i> Local engine<span>·</span><span>{} tables</span><span>·</span><span>{:.1} KiB</span><div class="fill"></div>OxiginDB {}</div></div><div id="feedback" role="status" aria-live="polite"></div></body></html>"#,
         visible(&schema).count(),
         schema.bytes as f64 / 1024.,
         RELEASE
@@ -433,7 +478,7 @@ fn sql_button(action: &str, class: &str, ic: &str, title: &str, label: &str) -> 
 fn editor(ws: &Workspace, admin: bool, token: &str) -> String {
     let sheet = &ws.tabs[ws.current];
     let mut s = format!(
-        r#"<form id="sql" class="codebox" action="/" method="post">{token}{}<div class="tabs">"#,
+        r#"<form id="sql" class="codebox" action="/" method="post">{token}{}<div class="tab-bar"><div class="tabs" aria-label="Queries">"#,
         hidden("epoch", &ws.epoch.to_string())
     );
     for (i, t) in ws.tabs.iter().enumerate() {
@@ -456,6 +501,8 @@ fn editor(ws: &Workspace, admin: bool, token: &str) -> String {
     } else {
         String::new()
     };
+    let copy = icon("copy");
+    let up = icon("up");
     let lines = sheet.sql.lines().count().clamp(1, 1000);
     let numbers = (1..=lines)
         .map(|n| n.to_string())
@@ -463,7 +510,8 @@ fn editor(ws: &Workspace, admin: bool, token: &str) -> String {
         .join("\n");
     let _ = write!(
         s,
-        r#"<button name="action" value="new" class="icon-btn" accesskey="n" title="New query · Alt+N">{}</button><div class="fill"></div>{undo}<button type="button" class="icon-btn" popovertarget="editor-help" aria-label="Editor help" title="Editor help">{}</button><button name="action" value="close" class="icon-btn" title="Close current tab">{}</button></div><div class="editor"><div class="codearea"><pre class="nums" aria-hidden="true">{numbers}</pre><div class="source"><pre aria-hidden="true">{}</pre><textarea name="sql" wrap="off" aria-label="SQL query" spellcheck="false" placeholder="Write a SQL query…" autocapitalize="off">{}</textarea></div></div></div><div class="actions"><button name="action" value="run" accesskey="r" class="btn play">{} Run query <kbd>Alt R</kbd></button><button name="action" value="explain" class="btn text">{} Explain</button><button name="action" value="draft" class="btn text" title="Keep this tab in the current session">{} Save draft</button><div class="fill"></div>"#,
+        r#"<button name="action" value="new" class="icon-btn" accesskey="n" title="New query · Alt+N">{}</button></div><div class="tab-tools">{undo}<button type="button" class="icon-btn enhanced copy-sql" aria-label="Copy SQL" title="Copy SQL">{copy}</button><button type="button" class="icon-btn" popovertarget="editor-help" aria-label="Editor help" title="Editor help">{}</button><button name="action" value="close" class="icon-btn" title="Close current tab">{}</button><button type="button" class="icon-btn enhanced fold-editor" aria-expanded="true" aria-controls="editor" title="Collapse editor" aria-label="Collapse editor">{up}</button></div></div><div class="editor" id="editor"><div class="codearea"><pre class="nums" aria-hidden="true">{numbers}</pre><div class="source"><pre aria-hidden="true">{}</pre><textarea name="sql" wrap="off" aria-label="SQL query" spellcheck="false" autocomplete="off" placeholder="Write a SQL query…" autocapitalize="off">
+{}</textarea></div></div></div><div class="actions"><button name="action" value="run" accesskey="r" class="btn play">{} Run query <kbd>Alt R</kbd></button><button name="action" value="explain" class="btn text" title="Show execution plan">{} Explain</button><button name="action" value="draft" class="btn text" title="Keep this tab in the current session">{} Save draft</button><div class="fill"></div><span class="position enhanced"></span>"#,
         icon("plus"),
         icon("help"),
         icon("close"),
@@ -480,7 +528,7 @@ fn editor(ws: &Workspace, admin: bool, token: &str) -> String {
             icon("shield")
         );
     }
-    s.push_str(r#"</div></form><div id="editor-help" popover><div class="pal-title">Working with SQL<button class="icon-btn" popovertarget="editor-help" aria-label="Close">×</button></div><p>Run a read-only query with <kbd>Alt R</kbd>. Open a query tab with <kbd>Alt N</kbd> or the command menu with <kbd>Alt K</kbd>. Browser access keys vary by platform.</p><p>Expand a table to see its columns. Select a row number in Results to read full values. Press Enter in Filter rows to search.</p><p>Editor tabs remember filters and sorting. Reopen the last closed tab with the history icon. Save important queries separately before signing out or changing databases.</p></div>"#);
+    s.push_str(r#"</div></form><div id="editor-help" popover><div class="pal-title">Working with SQL<button class="icon-btn" popovertarget="editor-help" aria-label="Close">×</button></div><p>Run a read-only query with <kbd>Alt R</kbd>. Open a query tab with <kbd>Alt N</kbd> or the command menu with <kbd>Alt K</kbd>. Browser access keys vary by platform.</p><p>With browser shortcuts enabled, use <kbd>Ctrl K</kbd> to search, <kbd>Ctrl Enter</kbd> to run the full read-only batch from the editor, and <kbd>Ctrl S</kbd> to keep a draft. Use ⌘ on Mac.</p><p>Press <kbd>Ctrl G</kbd> to enter the results. Move with the arrows, copy a value with <kbd>Ctrl C</kbd>, or press <kbd>Enter</kbd> to inspect the row. Expand a table to see its columns. Select a row number in Results to read full values. Press Enter in Filter rows to search.</p><p>Editor tabs remember filters and sorting. Reopen the last closed tab with the history icon. Switching databases clears results and history. Save important queries separately before signing out.</p></div>"#);
     if !sheet.executed {
         if admin && sheet.name == "First table" && ws.table.is_empty() {
             s.push_str(r#"<div class="panel blank"><h2>Create your first table</h2><p>Design columns visually or review the example above and use <strong>Write controls → Apply changes</strong>.</p><button form="sql" name="action" value="page:databases" class="btn primary import-link">Design a table</button> <button form="sql" name="action" value="page:import" class="btn import-link">Import CSV</button></div>"#);
@@ -489,9 +537,11 @@ fn editor(ws: &Workspace, admin: bool, token: &str) -> String {
         }
         return s;
     }
-    if sheet.edited {
-        s.push_str(r#"<div class="draft-info" role="status">Draft changed. Results below are from the previous run.</div>"#);
-    }
+    let stale = if sheet.edited { "" } else { " hidden" };
+    let _ = write!(
+        s,
+        r#"<div class="draft-info" role="status"{stale}>Draft changed. Results below are from the previous run.</div>"#
+    );
     let q = &sheet.data;
     let state = ws.grid();
     let order = ws.order();
@@ -527,9 +577,17 @@ fn editor(ws: &Workspace, admin: bool, token: &str) -> String {
     } else {
         format!("{} of {} rows", order.len(), q.rows.len())
     };
+    let density = if state.view == "grid" && !q.columns.is_empty() {
+        format!(
+            r#"<button type="button" class="icon-btn enhanced density" aria-pressed="false" aria-label="Compact rows" title="Compact rows">{}</button>"#,
+            icon("density")
+        )
+    } else {
+        String::new()
+    };
     let _ = write!(
         s,
-        r#"<div class="fill"></div><div class="elapsed">{} {}<b>·</b> {count}</div><div class="filter"><input form="sql" aria-label="Filter results" type="search" name="filter" value="{}" placeholder="Filter rows" autocomplete="off">{}{clear}</div>{}</div>"#,
+        r#"<div class="fill"></div><div class="elapsed">{} {}<b>·</b> {count}</div><div class="filter"><input form="sql" aria-label="Filter results" type="search" name="filter" value="{}" placeholder="Filter rows" autocomplete="off">{}{clear}</div>{density}{}</div>"#,
         icon("clock"),
         duration(sheet.elapsed),
         h(&state.filter),
@@ -537,7 +595,7 @@ fn editor(ws: &Workspace, admin: bool, token: &str) -> String {
         button(
             token,
             "export",
-            &[],
+            &[("epoch", &ws.epoch.to_string())],
             "btn",
             "download",
             "Download filtered CSV",
@@ -636,7 +694,7 @@ fn inspector(q: &QueryResult, order: &[usize], index: usize) -> String {
 fn grid(ws: &Workspace, q: &QueryResult, order: &[usize]) -> String {
     let grid = ws.grid();
     let mut out = String::from(
-        r#"<div class="split-view"><div class="scroll"><table class="data"><thead><tr><th>#</th>"#,
+        r#"<div class="split-view"><div class="scroll"><table class="data" aria-label="Query results"><thead><tr><th>#</th>"#,
     );
     for (i, c) in q.columns.iter().enumerate() {
         let is_num = q
@@ -655,7 +713,12 @@ fn grid(ws: &Workspace, q: &QueryResult, order: &[usize]) -> String {
         };
         let _ = write!(
             out,
-            "<th>{}</th>",
+            r#"<th scope="col" aria-sort="{}">{}</th>"#,
+            match arrow {
+                " ↓" => "descending",
+                " ↑" => "ascending",
+                _ => "none",
+            },
             sql_button(
                 &format!("sort:{i}"),
                 "col",
@@ -700,7 +763,16 @@ fn grid(ws: &Workspace, q: &QueryResult, order: &[usize]) -> String {
                 ("customer", _) => format!("<strong>{short}</strong>"),
                 _ => short.clone(),
             };
-            let _ = write!(out, r#"<td title="{short}">{cell}</td>"#);
+            // Use the unformatted value for copy, even when the visible cell is abbreviated.
+            let raw = if txt.contains(['\0', '\r'])
+                || txt.len() > 500 && txt.chars().nth(500).is_some()
+            {
+                let json = serde_json::to_string(&txt).expect("a string is valid JSON");
+                format!(r#" data-raw="{}""#, h(&json))
+            } else {
+                String::new()
+            };
+            let _ = write!(out, r#"<td title="{short}"{raw}>{cell}</td>"#);
         }
         out.push_str("</tr>");
     }
@@ -724,7 +796,7 @@ fn grid(ws: &Workspace, q: &QueryResult, order: &[usize]) -> String {
     }
     let _ = write!(
         out,
-        r#"</div><div class="pages"><strong>{}–{} of {}</strong><span class="inspect-hint">Select a row number to inspect it</span><div class="fill"></div>"#,
+        r#"</div><div class="pages"><strong>{}–{} of {}</strong><span class="inspect-hint">Select a row number to inspect it</span><div class="copy-tools" hidden><button type="button" class="btn copy-cell">Copy value</button><button type="button" class="btn copy-row">Copy row</button></div><div class="fill"></div>"#,
         (grid.offset + 1).min(order.len()),
         (grid.offset + 25).min(order.len()),
         order.len()
@@ -811,7 +883,10 @@ fn simple(q: &QueryResult) -> String {
     out.push_str("</tbody></table></div>");
     out
 }
-fn explorer(ws: &Workspace, s: &Schema, t: &str) -> String {
+fn explorer(ws: &Workspace, s: &Schema, t: &str, admin: bool) -> String {
+    if let Some(html) = entry::render(ws, admin, t) {
+        return html;
+    }
     let mut out = String::from(r#"<section class="layout"><div class="panel pad"><h2>Tables</h2>"#);
     for table in visible(s) {
         out.push_str(&button(
@@ -834,9 +909,22 @@ fn explorer(ws: &Workspace, s: &Schema, t: &str) -> String {
         .or_else(|| visible(s).next())
     {
         let args = [("name", table.name.as_str())];
+        let add = if admin {
+            button(
+                t,
+                "row_new",
+                &args,
+                "btn primary",
+                "plus",
+                "Add row",
+                "Add row",
+            )
+        } else {
+            String::new()
+        };
         let _ = write!(
             out,
-            r#"<div class="tools"><h2>{}</h2><span class="dim">{} rows</span><div class="fill"></div>{}{}</div><div class="scroll"><table><thead><tr><th>Column</th><th>Type</th><th>Nullable</th><th>Indexes</th></tr></thead><tbody>"#,
+            r#"<div class="tools"><h2>{}</h2><span class="dim">{} rows</span><div class="fill"></div>{}{}{add}</div><div class="scroll"><table><thead><tr><th>Column</th><th>Type</th><th>Nullable</th><th>Indexes</th></tr></thead><tbody>"#,
             h(&table.name),
             table.rows,
             button(
@@ -848,15 +936,7 @@ fn explorer(ws: &Workspace, s: &Schema, t: &str) -> String {
                 "Profile table",
                 "Profile"
             ),
-            button(
-                t,
-                "open",
-                &args,
-                "btn primary",
-                "sql",
-                "Query table",
-                "Query"
-            )
+            button(t, "open", &args, "btn", "sql", "Query table", "Query")
         );
         for c in &table.columns {
             let mut keys: Vec<_> = table

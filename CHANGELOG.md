@@ -1,5 +1,17 @@
 # Release history
 
+## [v0.6.0 · Pre-Preview](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.6.0-pre-preview)
+
+- Find actions, tables and open tabs with **Ctrl+K** in [Web](WEB.md#keyboard-shortcuts) and [Studio](docs/Studio.md#find-an-action-table-or-open-tab). Studio's Explorer search now uses **Ctrl+Shift+F**.
+- Press **Ctrl+G** to navigate results, copy a value or a row and inspect records with **Enter**. Collapse the Web editor and sidebar to work with wider tables.
+- Create a table, [review a first row](WEB.md#add-a-row-without-sql) and insert it without SQL. Validation preserves the entered values for corrections.
+- Restore recent SQL tabs after a database switch during the same Web session. In Studio, reopen a closed script with **Ctrl+Shift+R**. Neither action runs the script.
+- Keep filtering in the grid when pressing Enter. Reject outdated CSV forms when a second browser tab has changed the results.
+
+**Upgrade.** Storage formats are unchanged from 0.5.0. Back up test files and save scripts before closing the old version. Use disposable data only.
+
+[Windows x64 download](https://github.com/Cosmic-Game-studios/OxiginDB/releases/download/v0.6.0-pre-preview/OxiginDB-0.6.0-pre-preview-Windows-x64.zip)
+
 ## [v0.5.0 · Pre-Preview](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.5.0-pre-preview)
 
 - Select Paged index paths with unique-key bounds and bounded probes. Use literal LIKE prefixes in both storage engines.

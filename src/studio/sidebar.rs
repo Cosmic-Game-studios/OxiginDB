@@ -24,11 +24,6 @@ pub fn search(
         StrokeKind::Inside,
     );
     icon(&u, r.left() + 17., r.center().y, Icon::Search, DIM);
-    if name == "tables" && txt.is_empty() && !active {
-        let key = rect(r.right() - 54., r.center().y - 10., 46., 20.);
-        u.painter().rect_filled(key, 4., SOFT);
-        middle(&u, key, lang.text("Ctrl K", "Strg K"), mono(11.), MUTED);
-    }
     let edit = TextEdit::singleline(txt)
         .id(id)
         .hint_text(RichText::new(hint).color(DIM))
@@ -45,6 +40,14 @@ pub fn search(
         ),
         edit,
     );
+    let resp = if name == "tables" {
+        resp.on_hover_text(lang.text(
+            "Search tables  ·  Ctrl+Shift+F",
+            "Tabellen suchen  ·  Strg+Shift+F",
+        ))
+    } else {
+        resp
+    };
     if focus {
         resp.request_focus();
     }
@@ -69,10 +72,13 @@ impl Studio {
         fill(ui, rect(0., 0., w, 60.), TOP);
         logo(ui, 17., 14.);
         label(ui, 59., 29., "OxiginDB", bold(21.), FG);
-        label(ui, 157., 30., "Studio", font(16.), MUTED);
+        let shift = if w < 965. { 58. } else { 0. };
+        if shift == 0. {
+            label(ui, 157., 30., "Studio", font(16.), MUTED);
+        }
         if tool(
             ui,
-            rect(215., 14., 32., 32.),
+            rect(215. - shift, 14., 32., 32.),
             "side",
             Icon::Sidebar,
             "",
@@ -81,9 +87,9 @@ impl Studio {
         ) {
             self.sidebar = !self.sidebar;
         }
-        line(ui, 258., 15., 0., 30.);
-        icon(ui, 288., 30., Icon::Database, ACC);
-        let compact = w < 990.;
+        line(ui, 258. - shift, 15., 0., 30.);
+        icon(ui, 288. - shift, 30., Icon::Database, ACC);
+        let compact = w < 1110.;
         let backup = if compact {
             rect(w - 339., 14., 34., 32.)
         } else {
@@ -118,22 +124,62 @@ impl Studio {
             }
             middle(ui, item, code, bold(12.), if active { ACC } else { MUTED });
         }
+        let command_w = (langs.left() - 487.).clamp(82., 264.);
+        let command = rect(langs.left() - command_w - 16., 13., command_w, 34.);
+        let trigger = hit(ui, command, "commands");
+        let over = trigger.hovered() || self.palette.is_some();
+        ui.painter().rect(
+            command,
+            7.,
+            BG,
+            Stroke::new(1_f32, if over { ACC } else { BORDER }),
+            StrokeKind::Inside,
+        );
+        icon(
+            ui,
+            command.left() + 18.,
+            30.,
+            Icon::Search,
+            if over { ACC } else { MUTED },
+        );
+        if command.width() > 154. {
+            label(
+                ui,
+                command.left() + 34.,
+                30.,
+                self.lang.text("Commands", "Befehle"),
+                font(13.5),
+                MUTED,
+            );
+        }
+        let cap = rect(command.right() - 55., 19., 48., 22.);
+        ui.painter().rect_filled(cap, 4., SOFT);
+        middle(ui, cap, self.lang.text("Ctrl K", "Strg K"), mono(12.), FG);
+        if trigger
+            .on_hover_text(self.lang.text(
+                "Find actions, tables and tabs  ·  Ctrl+K",
+                "Aktionen, Tabellen und Tabs suchen  ·  Strg+K",
+            ))
+            .clicked()
+        {
+            self.open_palette(ui.ctx());
+        }
         let title = self
             .path
             .as_ref()
             .and_then(|p| p.file_stem())
             .and_then(|s| s.to_str())
             .unwrap_or(self.lang.text("In memory", "Arbeitsspeicher"));
-        let dw = (langs.left() - 318.).clamp(50., 350.);
-        let name = if self.sample {
+        let dw = (command.left() - 318. + shift).clamp(30., 350.);
+        let name = if self.sample && dw >= 138. {
             format!("{title}   /   {}", self.lang.text("Sample", "Beispiel"))
         } else {
             title.to_owned()
         };
-        ellipsis(ui, rect(306., 10., dw, 40.), &name, bold(14.5), FG);
+        ellipsis(ui, rect(306. - shift, 10., dw, 40.), &name, bold(14.5), FG);
         if let Some(p) = &self.path {
             ui.interact(
-                rect(274., 12., dw + 34., 36.),
+                rect(274. - shift, 12., dw + 34., 36.),
                 ui.id().with("db-tip"),
                 Sense::hover(),
             )
@@ -464,22 +510,28 @@ impl Studio {
         }
     }
     pub fn help_modal(&mut self, ctx: &Context) {
-        let id = Id::new("help-box");
-        let res = Modal::new(id)
-            .area(Modal::default_area(id).fade_in(false))
-            .frame(Frame::window(&ctx.style()).inner_margin(24))
+        let res = workspace::dialog("help-box")
             .show(ctx, |ui| {
-                ui.set_width(492.);
+                ui.set_width(574.);
                 ui.label(RichText::new("OxiginDB Studio").font(bold(22.)));
                 ui.label(RichText::new(format!("{}   /   {RELEASE}", self.lang.text("Local SQL database", "Lokale SQL-Datenbank"))).color(ACC));
                 ui.add_space(8.);
-                Grid::new("keys").min_col_width(150.).spacing([14.,8.]).show(ui, |ui| {
+                ScrollArea::vertical().max_height((ctx.content_rect().height()-190.).clamp(180.,555.)).show(ui, |ui|{
+                Grid::new("keys").min_col_width(168.).spacing([14.,8.]).show(ui, |ui| {
                     for (key, action) in [
+                        (self.lang.text("Ctrl+K", "Strg+K"), self.lang.text("Find actions, tables and tabs", "Aktionen, Tabellen und Tabs suchen")),
+                        (self.lang.text("Ctrl+Shift+F", "Strg+Shift+F"), self.lang.text("Filter tables in Explorer", "Tabellen im Explorer filtern")),
+                        (self.lang.text("Ctrl+G", "Strg+G"), self.lang.text("Navigate cells with the arrow keys", "Mit Pfeiltasten durch Ergebniszellen gehen")),
+                        ("Enter", self.lang.text("Inspect the selected row", "Ausgewählte Zeile ansehen")),
+                        (self.lang.text("Ctrl+C / Ctrl+Shift+C", "Strg+C / Strg+Shift+C"), self.lang.text("Copy the selected value or row", "Markierten Wert oder Zeile kopieren")),
+                        (self.lang.text("Ctrl+Shift+R", "Strg+Shift+R"), self.lang.text("Reopen a closed SQL tab", "Geschlossenen SQL-Tab öffnen")),
+                        (self.lang.text("Ctrl+PgUp / PgDn", "Strg+Bild ↑ / ↓"), self.lang.text("Switch between open tabs", "Zwischen offenen Tabs wechseln")),
                         (self.lang.text("Ctrl+Enter  /  F5", "Strg+Enter  /  F5"), self.lang.text("Run the selection or the whole tab", "Markierung oder ganzen Tab ausführen")),
                         (self.lang.text("Ctrl+Space", "Strg+Leertaste"), self.lang.text("Show SQL suggestions at the cursor", "SQL-Vorschläge am Cursor öffnen")),
                         (self.lang.text("Ctrl+T", "Strg+T"), self.lang.text("New query", "Neue Abfrage")),
                         (self.lang.text("Ctrl+J", "Strg+J"), self.lang.text("Open the visual query builder", "Visuellen SQL-Builder öffnen")),
-                        (self.lang.text("Ctrl+K  /  Enter", "Strg+K  /  Enter"), self.lang.text("Find a table and open the first match", "Tabelle suchen und ersten Treffer öffnen")),
+                        (self.lang.text("Ctrl+Shift+T", "Strg+Shift+T"), self.lang.text("Create a table", "Tabelle erstellen")),
+                        (self.lang.text("Ctrl+Shift+M", "Strg+Shift+M"), self.lang.text("Migrate a database", "Datenbank migrieren")),
                         (self.lang.text("Ctrl+F  /  Esc", "Strg+F  /  Esc"), self.lang.text("Filter results or clear the active search", "Ergebnis filtern oder Suche löschen")),
                         (self.lang.text("Ctrl+E  /  F6", "Strg+E  /  F6"), self.lang.text("Focus editor or toggle full results", "Editor fokussieren oder Ergebnis vergrößern")),
                         (self.lang.text("Ctrl+W", "Strg+W"), self.lang.text("Close the current tab", "Aktuellen Tab schließen")),
@@ -502,6 +554,7 @@ impl Studio {
                 } else {
                     ui.colored_label(GOLD, self.lang.text("Temporary data disappears when you close Studio.", "Temporäre Daten gehen beim Schließen verloren."));
                 }
+                });
                 ui.add_space(8.);
                 if ui.button(self.lang.text("Close", "Schließen")).clicked() { ui.close(); }
             });

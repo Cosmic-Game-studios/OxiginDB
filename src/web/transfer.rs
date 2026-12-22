@@ -238,7 +238,7 @@ impl Transfer {
                     r#"<section class="panel dh-card">
                 <div class="dh-heading">{}<h2 role="status">Verified and saved {}</h2></div>
                 <p>{} · {} · {}</p>
-                <p>Your current database is still open. Copy unsaved SQL before switching to the new database.</p>
+                <p>Your current database is still open. Switching clears results and history. Recent SQL tabs stay in this session.</p>
                 {}{}<button class="btn primary">Open {}</button></form></section>{}"#,
                     icon("check"),
                     h(name),

@@ -3,6 +3,7 @@ use std::fmt::Write;
 
 impl Tab {
     pub fn clear_filter(&mut self) {
+        self.grid = Default::default();
         self.searching = false;
         self.filter.clear();
         if let Some(Ok(q)) = &self.result {
@@ -153,6 +154,7 @@ impl Studio {
                 t.searching = !t.searching;
                 focus = t.searching;
                 if !t.searching {
+                    t.grid = Default::default();
                     t.filter.clear();
                     t.order = ordered(q, &t.filter, t.sort);
                 }
@@ -168,6 +170,7 @@ impl Studio {
                     focus,
                     self.lang,
                 ) {
+                    t.grid = Default::default();
                     t.order = ordered(q, &t.filter, t.sort);
                 }
                 let count = format!("{} / {}", t.order.len(), q.rows.len());
@@ -194,6 +197,56 @@ impl Studio {
                     .x;
                 if right - x > info_width + 55. {
                     icon(ui, right - 36. - info_width, y, Icon::Check, ACC);
+                }
+                if right - x > info_width + 227.
+                    && t.view == View::Table
+                    && !t.order.is_empty()
+                    && !self.pending.as_ref().is_some_and(|(id, _)| *id == t.id)
+                {
+                    let browse = rect(right - 213. - info_width, y - 14., 158., 28.);
+                    let resp = hit(ui, browse, "browse");
+                    let focused = ui.memory(|m| m.has_focus(grid::id(t.id)));
+                    let color = if focused { ACC } else { MUTED };
+                    ui.painter().rect_filled(
+                        browse,
+                        6.,
+                        if focused {
+                            TINT
+                        } else if resp.hovered() {
+                            LINE
+                        } else {
+                            SOFT
+                        },
+                    );
+                    icon(ui, browse.left() + 16., y, Icon::Table, color);
+                    label(
+                        ui,
+                        browse.left() + 31.,
+                        y,
+                        self.lang.text("Browse cells", "Zellenauswahl"),
+                        bold(12.5),
+                        color,
+                    );
+                    end(
+                        ui,
+                        browse.right() - 10.,
+                        y,
+                        self.lang.text("Ctrl G", "Strg G"),
+                        mono(11.5),
+                        color,
+                    );
+                    if resp
+                        .on_hover_text(self.lang.text(
+                            "Use arrow keys to select a cell, then Enter for details.",
+                            "Mit Pfeiltasten eine Zelle wählen, dann Enter für Details.",
+                        ))
+                        .clicked()
+                    {
+                        self.focus = false;
+                        t.grid.cell.get_or_insert((0, 0));
+                        t.grid.reveal = true;
+                        grid::focus(ui.ctx(), t.id);
+                    }
                 }
             }
         }
@@ -339,16 +392,26 @@ impl Studio {
                         );
                     }
                     _ => {
+                        let mut bounds = body;
+                        if t.grid.cell.is_some() && body.height() >= 116. {
+                            let foot = body.with_min_y(body.bottom() - 40.);
+                            bounds.max.y = foot.top();
+                            if let Some(msg) = t.grid.footer(ui, foot, q, &t.order, self.lang, t.id)
+                            {
+                                message = Some(msg);
+                            }
+                        }
                         let (sort, copied) = draw_grid(
                             ui,
-                            body,
+                            bounds,
                             q,
                             &t.order,
-                            t.sort,
+                            Some((&mut t.grid, t.sort)),
                             (t.id, t.execution),
                             self.lang,
                         );
                         if let Some(idx) = sort {
+                            t.grid = Default::default();
                             t.sort = match t.sort {
                                 Some((c, false)) if c == idx => Some((idx, true)),
                                 Some((c, true)) if c == idx => None,
@@ -467,6 +530,14 @@ fn ordered(q: &QueryResult, filter: &str, sort: Option<(usize, bool)>) -> Vec<us
 }
 
 pub(super) fn delimited(q: &QueryResult, order: &[usize], sep: char) -> String {
+    format_rows(q, order, sep, true)
+}
+
+pub(super) fn copy_row(q: &QueryResult, idx: usize) -> String {
+    format_rows(q, &[idx], '\t', false)
+}
+
+fn format_rows(q: &QueryResult, order: &[usize], sep: char, headers: bool) -> String {
     let mut s = String::new();
     let mut field = |i: usize, v: &str, last: bool| {
         if i > 0 {
@@ -477,12 +548,14 @@ pub(super) fn delimited(q: &QueryResult, order: &[usize], sep: char) -> String {
         } else {
             s.push_str(v);
         }
-        if last {
+        if last && headers {
             s.push_str("\r\n");
         }
     };
-    for (i, name) in q.columns.iter().enumerate() {
-        field(i, name, i + 1 == q.columns.len());
+    if headers {
+        for (i, name) in q.columns.iter().enumerate() {
+            field(i, name, i + 1 == q.columns.len());
+        }
     }
     for &num in order {
         for (i, v) in q.rows[num].iter().enumerate() {
@@ -497,15 +570,33 @@ pub(super) fn delimited(q: &QueryResult, order: &[usize], sep: char) -> String {
     s
 }
 
+type GridState<'a> = (&'a mut grid::Selection, Option<(usize, bool)>);
 fn draw_grid(
     ui: &mut Ui,
     r: Rect,
     q: &QueryResult,
     order: &[usize],
-    sort: Option<(usize, bool)>,
+    state: Option<GridState<'_>>,
     id: (usize, usize),
     lang: Lang,
 ) -> (Option<usize>, bool) {
+    let active = state.is_some();
+    let mut fallback = grid::Selection::default();
+    let (grid, sort) = state.unwrap_or((&mut fallback, None));
+    if active {
+        let fid = grid::id(id.0);
+        ui.interact(r, fid, Sense::focusable_noninteractive());
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                fid,
+                EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            )
+        });
+    }
     let mut u = child(ui, r, "grid");
     u.spacing_mut().item_spacing = Vec2::ZERO;
     let mut clicked = None;
@@ -543,61 +634,119 @@ fn draw_grid(
     let total = nums + sum * mult;
     let h = 37.;
     let mut x0 = r.left();
-    let scroll = ScrollArea::both()
+    let mut scroller = ScrollArea::both()
         .id_salt(("grid", id, sort, order.len()))
-        .auto_shrink(false)
-        .show_rows(
-            &mut child(
-                &mut u,
-                rect(r.left(), r.top() + h, r.width(), r.height() - h),
-                "body",
-            ),
-            h,
-            order.len(),
-            |u, range| {
-                u.set_min_width(total);
-                x0 = u.max_rect().left();
-                for n in range {
-                    let idx = order[n];
-                    let (_, row) = u.allocate_space(vec2(total, h));
-                    let y = row.center().y;
-                    let hovered = u.rect_contains_pointer(row);
-                    fill(
-                        u,
-                        row,
-                        if hovered {
-                            c(0x1d2b32)
-                        } else if n % 2 == 1 {
-                            c(0x141920)
-                        } else {
-                            c(0x12171d)
-                        },
-                    );
-                    end(u, x0 + nums - 15., y, n + 1, mono(12.5), DIM);
-                    let mut x = x0 + nums;
-                    for (i, v) in q.rows[idx].iter().enumerate() {
-                        let w = widths[i] * mult;
-                        let cell = rect(x, row.top(), w, h);
-                        if u.is_rect_visible(cell) {
-                            let resp = hit(u, cell, ("cell", idx, i));
-                            if resp.clicked() {
-                                u.ctx().copy_text(v.to_string());
-                                copied = true;
-                            }
-                            line(u, x, row.top(), 0., h);
-                            draw_value(u, cell, &q.columns[i], v, lang);
-                            if resp.hovered() {
-                                resp.on_hover_text(
-                                    v.to_string().chars().take(2048).collect::<String>(),
-                                );
-                            }
-                        }
-                        x += w;
+        .auto_shrink(false);
+    grid.page = ((r.height() - h - 8.) / h).floor().max(1.) as usize;
+    if grid.reveal
+        && let Some((n, i)) = grid.cell
+    {
+        let x = nums + widths[..i].iter().sum::<f32>() * mult;
+        let y = n as f32 * h;
+        let dx = grid
+            .offset
+            .x
+            .min(x)
+            .max(x + widths[i] * mult - r.width() + 9.)
+            .min(x);
+        let dy = grid
+            .offset
+            .y
+            .min(y)
+            .max(y + 2. * h - r.height() + 9.)
+            .min(y);
+        scroller = scroller.scroll_offset(vec2(dx, dy));
+        grid.reveal = false;
+    }
+    let scroll = scroller.show_rows(
+        &mut child(
+            &mut u,
+            rect(r.left(), r.top() + h, r.width(), r.height() - h),
+            "body",
+        ),
+        h,
+        order.len(),
+        |u, range| {
+            u.set_min_width(total);
+            x0 = u.max_rect().left();
+            for n in range {
+                let idx = order[n];
+                let (_, row) = u.allocate_space(vec2(total, h));
+                let y = row.center().y;
+                let hovered = u.rect_contains_pointer(row);
+                let chosen = grid.cell.is_some_and(|(selected, _)| selected == n);
+                fill(
+                    u,
+                    row,
+                    if chosen {
+                        c(0x192f31)
+                    } else if hovered {
+                        c(0x1d2b32)
+                    } else if n % 2 == 1 {
+                        c(0x141920)
+                    } else {
+                        c(0x12171d)
+                    },
+                );
+                if active {
+                    let number = rect(x0, row.top(), nums, h);
+                    let click = hit(u, number, ("number", n))
+                        .on_hover_text(lang.text("Inspect row", "Zeile ansehen"));
+                    if click.hovered() {
+                        fill(u, number, TINT);
                     }
-                    line(u, x0, row.bottom() - 0.5, total, 0.);
+                    if click.clicked() {
+                        grid.cell = Some((n, 0));
+                        grid.inspect = true;
+                    }
                 }
-            },
-        );
+                end(
+                    u,
+                    x0 + nums - 15.,
+                    y,
+                    n + 1,
+                    mono(12.5),
+                    if chosen { ACC } else { DIM },
+                );
+                let mut x = x0 + nums;
+                for (i, v) in q.rows[idx].iter().enumerate() {
+                    let w = widths[i] * mult;
+                    let cell = rect(x, row.top(), w, h);
+                    if u.is_rect_visible(cell) {
+                        let resp = hit(u, cell, ("cell", idx, i));
+                        if resp.clicked() {
+                            if active {
+                                grid.cell = Some((n, i));
+                                grid.reveal = true;
+                                grid::focus(u.ctx(), id.0);
+                            }
+                            u.ctx().copy_text(v.to_string());
+                            copied = true;
+                        }
+                        line(u, x, row.top(), 0., h);
+                        if grid.cell == Some((n, i)) {
+                            u.painter().rect(
+                                cell.shrink(1.),
+                                4.,
+                                TINT,
+                                Stroke::new(1.5_f32, ACC),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        draw_value(u, cell, &q.columns[i], v, lang);
+                        if resp.hovered() {
+                            resp.on_hover_text(
+                                v.to_string().chars().take(2048).collect::<String>(),
+                            );
+                        }
+                    }
+                    x += w;
+                }
+                line(u, x0, row.bottom() - 0.5, total, 0.);
+            }
+        },
+    );
+    grid.offset = scroll.state.offset;
     x0 = r.left() - scroll.state.offset.x;
     fill(&u, rect(r.left(), r.top(), r.width(), h), SOFT);
     let y = r.top() + h * 0.5;
@@ -607,7 +756,9 @@ fn draw_grid(
         let w = widths[i] * mult;
         let cell = rect(x, r.top(), w, h);
         let resp = hit(&u, cell, ("header", i));
-        if id.1 > 0 && resp.hovered() {
+        if grid.cell.is_some_and(|(_, col)| col == i) {
+            fill(&u, cell, TINT);
+        } else if id.1 > 0 && resp.hovered() {
             fill(&u, cell, LINE);
         }
         line(&u, x, r.top(), 0., h);
