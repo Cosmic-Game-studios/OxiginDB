@@ -9,7 +9,7 @@ pub fn layout(ui: &Ui, text: &dyn TextBuffer, _wrap_width: f32) -> Arc<Galley> {
     ui.fonts_mut(|fonts| fonts.layout_job(job))
 }
 
-fn highlight(sql: &str) -> LayoutJob {
+pub(super) fn highlight(sql: &str) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     job.text.reserve(sql.len());

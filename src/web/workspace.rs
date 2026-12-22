@@ -4,6 +4,10 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 #[path = "demo.rs"]
 mod demo;
+#[path = "designer.rs"]
+mod designer;
+#[path = "integrations.rs"]
+mod integrations;
 #[path = "profile.rs"]
 mod profile;
 #[path = "stores.rs"]
@@ -22,7 +26,11 @@ pub const CSS: &str = concat!(
     "\n",
     include_str!("stores.css"),
     "\n",
-    include_str!("editor.css")
+    include_str!("editor.css"),
+    "\n",
+    include_str!("designer.css"),
+    "\n",
+    include_str!("integrations.css")
 );
 pub const JS: &str = "";
 pub enum Reply {
@@ -35,12 +43,16 @@ fn field<'a>(f: &'a Fields, k: &str) -> &'a str {
     f.get(k).map_or("", String::as_str)
 }
 const SQL: &str = "sql";
-const PAGES: [&str; 7] = [
+const PAGES: [&str; 11] = [
     SQL,
+    "designer",
     "explorer",
     "analytics",
     "documents",
     "keys",
+    "vectors",
+    "agents",
+    "databases",
     "history",
     "import",
 ];
@@ -143,6 +155,8 @@ struct Entry {
     ok: bool,
 }
 pub struct Workspace {
+    tools: integrations::Tools,
+    designer: designer::Designer,
     db_name: String,
     db_names: Vec<String>,
     initialized: bool,
@@ -166,6 +180,8 @@ pub struct Workspace {
 impl Workspace {
     pub fn new() -> Self {
         Self {
+            designer: Default::default(),
+            tools: Default::default(),
             db_name: "Main".into(),
             db_names: vec![],
             initialized: false,
@@ -324,6 +340,8 @@ impl Workspace {
         }
         match action {
             "page" if PAGES.contains(&arg) => self.page = arg.into(),
+            a if a.starts_with("design_") => designer::action(self, db, f)?,
+            a if a.starts_with("vector_") => integrations::action(self, db, admin, f)?,
             "theme" => self.dark = !self.dark,
             "draft" => self.note = Some("Draft kept in this browser session.".into()),
             "command" => {
@@ -607,7 +625,9 @@ impl Workspace {
             self.issue = None;
             self.note = None;
         }
-        Reply::Html(view::render(self, db, admin, csrf))
+        let html = view::render(self, db, admin, csrf);
+        self.tools.reveal = None;
+        Reply::Html(html)
     }
 }
 fn csv(q: &QueryResult, indices: &[usize]) -> String {

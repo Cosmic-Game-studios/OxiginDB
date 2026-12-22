@@ -85,14 +85,14 @@ impl Studio {
         icon(ui, 288., 30., Icon::Database, ACC);
         let compact = w < 990.;
         let backup = if compact {
-            rect(w - 300., 14., 34., 32.)
+            rect(w - 339., 14., 34., 32.)
         } else {
-            rect(w - 436., 14., 109., 32.)
+            rect(w - 436., 14., 94., 32.)
         };
         let open = if compact {
-            rect(w - 259., 14., 34., 32.)
+            rect(w - 298., 14., 34., 32.)
         } else {
-            rect(w - 319., 14., 100., 32.)
+            rect(w - 337., 14., 79., 32.)
         };
         let langs = rect(backup.left() - 90., 15., 74., 30.);
         ui.painter().rect(
@@ -169,6 +169,19 @@ impl Studio {
             self.lang.text("Open database", "Datenbank öffnen"),
         ) {
             self.switch(false);
+        }
+        if tool(
+            ui,
+            rect(w - 254., 14., 34., 32.),
+            "trash",
+            Icon::Trash,
+            "",
+            self.lang.text(
+                "Delete a closed database…",
+                "Geschlossene Datenbank löschen…",
+            ),
+        ) {
+            self.trash_dialog();
         }
         let new = rect(w - 210., 13., 155., 34.);
         ui.painter()
@@ -444,6 +457,7 @@ impl Studio {
                         (self.lang.text("Ctrl+Enter  /  F5", "Strg+Enter  /  F5"), self.lang.text("Run the selection or the whole tab", "Markierung oder ganzen Tab ausführen")),
                         (self.lang.text("Ctrl+Space", "Strg+Leertaste"), self.lang.text("Show SQL suggestions at the cursor", "SQL-Vorschläge am Cursor öffnen")),
                         (self.lang.text("Ctrl+T", "Strg+T"), self.lang.text("New query", "Neue Abfrage")),
+                        (self.lang.text("Ctrl+J", "Strg+J"), self.lang.text("Open the visual query builder", "Visuellen SQL-Builder öffnen")),
                         (self.lang.text("Ctrl+K  /  Enter", "Strg+K  /  Enter"), self.lang.text("Find a table and open the first match", "Tabelle suchen und ersten Treffer öffnen")),
                         (self.lang.text("Ctrl+F  /  Esc", "Strg+F  /  Esc"), self.lang.text("Filter results or clear the active search", "Ergebnis filtern oder Suche löschen")),
                         (self.lang.text("Ctrl+E  /  F6", "Strg+E  /  F6"), self.lang.text("Focus editor or toggle full results", "Editor fokussieren oder Ergebnis vergrößern")),

@@ -1,6 +1,9 @@
 //! A web instance exposes one startup database and a dedicated directory
 //! of databases created by its administrators. Requests never supply paths.
 use oxigindb::Database;
+#[cfg(windows)]
+#[path = "../move_windows.rs"]
+mod move_windows;
 use std::{
     collections::HashMap,
     fs, io,
@@ -46,6 +49,68 @@ fn link(metadata: &fs::Metadata) -> bool {
     metadata.is_symlink()
 }
 
+fn folder_exists(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if !link(&m) && m.is_dir() => Ok(true),
+        Ok(_) => Err("The database directory is not a regular folder.".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("Cannot access the database directory ({e}).")),
+    }
+}
+
+// Count even broken links and non-database occupants as collisions. A name
+// in the trash stays reserved until restoration, including on case-sensitive FS.
+fn occupied(dir: &Path, key: &str) -> Result<bool, String> {
+    if !folder_exists(dir)? {
+        return Ok(false);
+    }
+    let target = format!("{key}.oxdb");
+    for entry in fs::read_dir(dir).map_err(|e| format!("Cannot list databases ({e})."))? {
+        let name = entry.map_err(|e| e.to_string())?.file_name();
+        if name.to_str().is_some_and(|s| s.to_lowercase() == target) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn regular(path: &Path) -> Result<fs::Metadata, String> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|e| format!("Cannot inspect database ({e})."))?;
+    if link(&metadata) || !metadata.is_file() {
+        return Err("Only regular database files can be moved.".into());
+    }
+    Ok(metadata)
+}
+
+// Exact spelling is required, and an ambiguous case-folded name must never
+// resolve to an active handle for a different file on case-sensitive systems.
+fn require_name(names: &[String], name: &str, key: &str) -> Result<(), String> {
+    if !names.iter().any(|n| n == name) {
+        return Err("Database not found. Refresh the list and try again.".into());
+    }
+    if names.iter().filter(|n| n.to_lowercase() == key).count() != 1 {
+        return Err("Multiple databases use this name. Resolve the name conflict first.".into());
+    }
+    Ok(())
+}
+
+fn check_file(path: &Path, opened: &fs::Metadata) -> Result<(), String> {
+    let present = regular(path)?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        opened.dev() == present.dev() && opened.ino() == present.ino()
+    };
+    #[cfg(not(unix))]
+    let same = opened.created().ok() == present.created().ok()
+        && opened.modified().ok() == present.modified().ok();
+    if !same || opened.len() != present.len() {
+        return Err("The database changed during this operation. Refresh and try again.".into());
+    }
+    Ok(())
+}
+
 impl Catalog {
     pub fn new(path: &Path) -> Self {
         let primary = path
@@ -62,29 +127,31 @@ impl Catalog {
         }
     }
 
-    fn folder_exists(&self) -> Result<bool, String> {
-        match fs::symlink_metadata(&self.folder) {
-            Ok(m) if !link(&m) && m.is_dir() => Ok(true),
-            Ok(_) => Err("The database directory is not a regular folder.".into()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(format!("Cannot access the database directory ({e}).")),
-        }
+    pub fn names(&self) -> Result<Vec<String>, String> {
+        self.list(&self.folder)
     }
 
-    pub fn names(&self) -> Result<Vec<String>, String> {
-        if !self.folder_exists()? {
+    pub fn trashed(&self) -> Result<Vec<String>, String> {
+        if !folder_exists(&self.folder)? {
             return Ok(Vec::new());
         }
+        self.list(&self.folder.join(".trash"))
+    }
+
+    fn list(&self, dir: &Path) -> Result<Vec<String>, String> {
+        if !folder_exists(dir)? {
+            return Ok(Vec::new());
+        }
+        let primary = self.primary.to_lowercase();
         let mut names = Vec::new();
-        for entry in
-            fs::read_dir(&self.folder).map_err(|e| format!("Cannot list databases ({e})."))?
-        {
+        for entry in fs::read_dir(dir).map_err(|e| format!("Cannot list databases ({e})."))? {
             let path = entry.map_err(|e| e.to_string())?.path();
             let Some(name) = path.file_stem().and_then(|n| n.to_str()) else {
                 continue;
             };
             if path.extension().is_some_and(|e| e == "oxdb")
                 && validate(name).is_ok()
+                && name.to_lowercase() != primary
                 && fs::symlink_metadata(&path).is_ok_and(|m| !link(&m) && m.is_file())
             {
                 names.push(name.to_owned());
@@ -102,24 +169,27 @@ impl Catalog {
             .lock()
             .map_err(|_| "Database catalog unavailable.")?;
         handles.retain(|_, db| db.strong_count() > 0);
-        let names = self.names()?;
         if create {
             if key == self.primary.to_lowercase()
-                || names.iter().any(|n| n.to_lowercase() == key)
+                || occupied(&self.folder, &key)?
                 || handles.contains_key(&key)
             {
                 return Err(
                     "That database already exists. Switch to it or choose another name.".into(),
                 );
             }
-            if !self.folder_exists()? {
+            if !folder_exists(&self.folder)? {
                 fs::create_dir(&self.folder)
                     .map_err(|e| format!("Cannot create the database directory ({e})."))?;
             }
-        } else {
-            if !names.iter().any(|n| n == name) {
-                return Err("Database not found. Refresh the list and try again.".into());
+            if occupied(&self.folder.join(".trash"), &key)? {
+                return Err(
+                    "That name is reserved in Trash. Restore the database or choose another name."
+                        .into(),
+                );
             }
+        } else {
+            require_name(&self.names()?, name, &key)?;
             if let Some(db) = handles.get(&key).and_then(Weak::upgrade) {
                 return Ok(db);
             }
@@ -133,11 +203,227 @@ impl Catalog {
         handles.insert(key, Arc::downgrade(&db));
         Ok(db)
     }
+
+    /// Move a closed managed database between the catalog and its trash.
+    /// Holding the catalog guard serializes moves with creation and selection.
+    pub fn recycle(&self, name: &str, restore: bool) -> Result<(), String> {
+        validate(name)?;
+        let key = name.to_lowercase();
+        if key == self.primary.to_lowercase() {
+            return Err("The startup database cannot be moved.".into());
+        }
+        let mut handles = self
+            .active
+            .lock()
+            .map_err(|_| "Database catalog unavailable.")?;
+        handles.retain(|_, db| db.strong_count() > 0);
+        if handles.contains_key(&key) {
+            return Err("Database in use. Revoke its active API keys and switch all sessions to another database first.".into());
+        }
+        let names = if restore {
+            self.trashed()?
+        } else {
+            self.names()?
+        };
+        require_name(&names, name, &key)?;
+        let trash = self.folder.join(".trash");
+        let (from, to) = if restore {
+            (&trash, &self.folder)
+        } else {
+            (&self.folder, &trash)
+        };
+        let file_name = format!("{name}.oxdb");
+        let source = from.join(&file_name);
+        let destination = to.join(&file_name);
+        if occupied(to, &key)? {
+            return Err("The destination already contains this name.".into());
+        }
+        regular(&source)?;
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        let file = options
+            .open(&source)
+            .map_err(|e| format!("Cannot open the database ({e})."))?;
+        file.try_lock().map_err(|e| {
+            format!("Cannot lock the database for moving. Close other connections ({e}).")
+        })?;
+        let opened = file.metadata().map_err(|e| e.to_string())?;
+        if link(&opened) || !opened.is_file() {
+            return Err("Invalid database file.".into());
+        }
+        oxigindb::wal::validate_locked(&file)?;
+        check_file(&source, &opened)?;
+        if !restore && !folder_exists(&trash)? {
+            fs::create_dir(&trash).map_err(|e| format!("Cannot create Trash ({e})."))?;
+        }
+        if !folder_exists(&self.folder)? || !folder_exists(&trash)? {
+            return Err("Database directory changed during the move.".into());
+        }
+        check_file(&source, &opened)?;
+        #[cfg(windows)]
+        {
+            move_windows::move_exclusive(&source, &destination, file)
+                .map_err(|e| format!("Cannot move database ({e})."))
+        }
+        #[cfg(not(windows))]
+        {
+            // Unlike rename, hard_link never replaces the destination. On a
+            // filesystem without hard links, failure leaves the source intact.
+            fs::hard_link(&source, &destination).map_err(|e| {
+                format!(
+                    "Failed to create a hard link. The original database remains in place ({e})."
+                )
+            })?;
+            check_file(&destination, &opened)?;
+            check_file(&source, &opened)?;
+            #[cfg(unix)]
+            fs::File::open(to).and_then(|d| d.sync_all()).map_err(|e| {
+                format!("Cannot synchronize destination. Both links retained ({e}).")
+            })?;
+            fs::remove_file(&source).map_err(|e| {
+                format!("The destination was linked but the original name could not be removed. Both links retained ({e}).")
+            })?;
+            #[cfg(unix)]
+            fs::File::open(from)
+                .and_then(|d| d.sync_all())
+                .map_err(|e| format!("Database moved but directory sync failed ({e})."))?;
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn case_aliases_must_be_unambiguous() {
+        let names = vec![String::from("Café"), String::from("CAFÉ")];
+        assert!(require_name(&names, "Café", "café").is_err());
+        assert!(require_name(&names[..1], "café", "café").is_err());
+        assert!(require_name(&names[..1], "Café", "café").is_ok());
+    }
+
+    #[test]
+    fn closed_database_roundtrips_with_its_name_reserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Main.oxdb");
+        let catalog = Catalog::new(&path);
+        assert!(catalog.trashed().unwrap().is_empty());
+        for bad in ["main", "Main", "..", "../db", "CON", "not.oxdb"] {
+            for restore in [true, false] {
+                assert!(catalog.recycle(bad, restore).is_err());
+            }
+        }
+        assert!(!catalog.folder.exists());
+        let db = catalog.select("Café", true).unwrap();
+        db.execute("CREATE TABLE a(id INT PRIMARY KEY);INSERT INTO a VALUES (42)")
+            .unwrap();
+        let session = db.clone();
+        drop(db);
+        assert!(
+            catalog
+                .recycle("Café", false)
+                .unwrap_err()
+                .contains("API keys")
+        );
+        drop(session);
+        let file = catalog.folder.join("Café.oxdb");
+        let bytes = fs::read(&file).unwrap();
+        let foreign = Database::open_existing(&file).unwrap();
+        assert!(catalog.recycle("Café", false).is_err());
+        drop(foreign);
+        catalog.recycle("Café", false).unwrap();
+        assert!(catalog.names().unwrap().is_empty());
+        assert!(!file.exists());
+        let catalog = Catalog::new(&path);
+        assert_eq!(catalog.trashed().unwrap(), ["Café"]);
+        assert!(catalog.select("CAFÉ", true).is_err());
+        assert!(catalog.select("Café", false).is_err());
+        let archived = catalog.folder.join(".trash/Café.oxdb");
+        assert_eq!(fs::read(&archived).unwrap(), bytes);
+        let external = Database::open_existing(&archived).unwrap();
+        assert!(catalog.recycle("Café", true).is_err());
+        drop(external);
+        catalog.recycle("Café", true).unwrap();
+        assert!(catalog.trashed().unwrap().is_empty());
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        assert_eq!(
+            catalog
+                .select("Café", false)
+                .unwrap()
+                .schema()
+                .unwrap()
+                .tables[0]
+                .rows,
+            1
+        );
+    }
+
+    #[test]
+    fn name_conflicts_and_incomplete_logs_are_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::new(&dir.path().join("Main.oxdb"));
+        drop(catalog.select("Orders", true).unwrap());
+        let source = catalog.folder.join("Orders.oxdb");
+        let trash = catalog.folder.join(".trash");
+        fs::create_dir(&trash).unwrap();
+        let other = trash.join("orders.oxdb");
+        fs::write(&other, b"keep").unwrap();
+        let before = fs::read(&source).unwrap();
+        assert!(catalog.recycle("Orders", false).is_err());
+        assert_eq!(fs::read(&source).unwrap(), before);
+        assert_eq!(fs::read(&other).unwrap(), b"keep");
+        drop(catalog.select("Sales", true).unwrap());
+        catalog.recycle("Sales", false).unwrap();
+        let blocker = catalog.folder.join("sALES.oxdb");
+        fs::write(&blocker, b"keep existing").unwrap();
+        assert!(catalog.recycle("Sales", true).is_err());
+        assert_eq!(fs::read(blocker).unwrap(), b"keep existing");
+        let partial = catalog.folder.join("Partial.oxdb");
+        let mut torn = before;
+        torn.extend_from_slice(b"TXN");
+        fs::write(&partial, &torn).unwrap();
+        assert!(catalog.recycle("Partial", false).is_err());
+        assert_eq!(fs::read(partial).unwrap(), torn);
+        assert!(!trash.join("Partial.oxdb").exists());
+    }
+
+    #[test]
+    fn malformed_trash_directory_blocks_moves_and_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::new(&dir.path().join("Main.oxdb"));
+        drop(catalog.select("Orders", true).unwrap());
+        fs::write(catalog.folder.join(".trash"), b"occupied").unwrap();
+        assert!(catalog.trashed().is_err());
+        assert!(catalog.recycle("Orders", false).is_err());
+        assert!(catalog.select("New", true).is_err());
+        assert_eq!(catalog.names().unwrap(), ["Orders"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_excluded_from_managed_moves() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Catalog::new(&dir.path().join("Main.oxdb"));
+        drop(catalog.select("Orders", true).unwrap());
+        symlink(
+            catalog.folder.join("Orders.oxdb"),
+            catalog.folder.join("Alias.oxdb"),
+        )
+        .unwrap();
+        assert!(catalog.recycle("Alias", false).is_err());
+        symlink(dir.path(), catalog.folder.join(".trash")).unwrap();
+        assert!(catalog.recycle("Orders", false).is_err());
+        assert!(catalog.trashed().is_err());
+        assert!(!dir.path().join("Orders.oxdb").exists());
+    }
     #[test]
     fn only_managed_names_and_never_overwrite() {
         let dir = tempfile::tempdir().unwrap();

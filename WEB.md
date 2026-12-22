@@ -1,4 +1,4 @@
-# OxiginDB Web · v0.1.1 · Pre-Preview
+# OxiginDB Web · v0.2.0 · Pre-Preview
 
 Open the Windows executable to run a database and its browser interface on the same computer. Leave the console open while you work. Press **Ctrl+C** in that console to stop the server.
 
@@ -20,6 +20,16 @@ Run these examples from the folder containing the executable. Pick one command p
 By default the server listens at [127.0.0.1 on port 7433](http://127.0.0.1:7433/) and uses `Daten\Web.oxdb` beside the executable. It adds demo data only when creating the default file. Use `--db PATH` for your own data. An explicit path opens an existing database or creates one in an existing directory. Relative paths resolve from your working directory. Close other OxiginDB programs using that file before you open it.
 
 The sign-in screen and sidebar display the release. You can also run `./OxiginWeb.exe --version`.
+
+## Build a visual query
+
+Choose **Visual editor**. On the sample database, select columns from **orders** and **customers**, connect **customer_id** to **id**, and choose **Update preview**. **Open in editor** creates a draft. Inspect the SQL before selecting **Run**. [Visual editor guide](docs/Designer.md).
+
+## Agents, vectors and indexing
+
+1. Select the intended database first. Under **Agents & API**, create a read-only key, copy it once and store it privately. Use [OxiginMCP](MCP.md) for a coding agent or the [REST endpoints](API.md) for an application.
+2. Open **Vector search** to store a passage, JSON metadata and an embedding. Supply vectors from the same external model when searching. The results show cosine similarity and source metadata. [Vector guide](VECTOR.md).
+3. Review **Automatic indexing** under **Agents & API** to see how often a temporary index served a query. [Eligibility and memory limits](OPTIMIZE.md).
 
 ## Work with your results
 
@@ -48,6 +58,12 @@ From the Rust source directory, run the web application and its tests with these
 cargo run --release --locked --no-default-features --features web --bin OxiginWeb -- --no-open
 cargo test --locked --no-default-features --features web --bin OxiginWeb
 ~~~
+
+## Delete and restore a database
+
+As Admin, revoke the database's API keys and switch every active session to another database. Select **Databases**, click **Delete**, type the exact name and confirm **Move to Trash**. **Restore** returns the file without replacing an existing database. The managed folder reserves names in its `.trash` subfolder. The startup database stays protected.
+
+Trash retains the complete file on disk. It is recoverable and does not securely erase data or free disk space. Keep a separate backup.
 
 ## Choose who can make changes
 

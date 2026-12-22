@@ -13,6 +13,8 @@ This design makes indexed reads independent of disk access once the database is 
 | [Studio](../src/studio/main.rs) | The native egui application owns a database handle and runs queries on a worker thread. |
 | [Web](../src/web/main.rs) | An Axum server listens on IPv4 loopback, by default on port 7433. Each browser session has a [workspace](../src/web/workspace.rs) and a selected database. The [catalog](../src/web/catalog.rs) lets sessions share open databases by name. |
 
+The [HTTP API](../API.md) shares Web's open database handles. Each key pins one database until revocation or shutdown. The [MCP process](../src/mcp/main.rs) maps stdio requests to those loopback endpoints. The separate [MySQL bridge](../MYSQL.md) opens a single external connection for metadata or confirmed maintenance.
+
 Studio and Web embed the library independently. Neither needs the TCP server. A database file has an exclusive lock for the lifetime of its open handle. To use one file from several clients, connect to the same server process. The TCP and HTTP services use separate protocols and credentials.
 
 ## How one request runs
@@ -69,3 +71,9 @@ On reopen, recovery checks each frame and replays its mutations in order. A reco
 The log retains earlier values after updates and deletes. There is no automatic compaction. [`Database::snapshot`](../src/snapshot.rs) writes the current tables, rows and index definitions into a separate file without overwriting an existing destination. Other readers can continue during the copy, while writers wait. The backup writer reads the new frames back to verify their checksums and structure before publishing the snapshot. The original file and its history remain intact.
 
 This pre-preview has no replication or automatic failover. Keep independent backups. Future builds may change the file format or replay semantics. The [integration tests](../tests/database.rs) demonstrate how to verify committed rows, indexes, locking and rollback through the public API.
+
+## Automatic indexes and vector retrieval
+
+The [adaptive index cache](../src/optimize.rs) belongs to each in-memory table. After repeated, selective scans it can build a sorted map from a hash to candidate row IDs. The executor rechecks predicates before returning matches. Mutations invalidate the cache. Temporary indexes never enter the transaction log or snapshots. See [eligibility and limits](../OPTIMIZE.md).
+
+The [vector store](../src/vector.rs) uses a reserved SQL table with a composite key encoded in a single primary column. An exact cosine search restricts the scan to one collection and keeps a bounded heap of the highest scoring passages. [Vector conventions](../VECTOR.md) describe model selection and dimensions.

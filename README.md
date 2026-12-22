@@ -1,14 +1,14 @@
 <h1 align="center"><img src="docs/oxigindb.svg" width="100%" alt="OxiginDB — A local database written in Rust"></h1>
 
 <p align="center">
-  <strong>v0.1.1 · Pre-Preview</strong> &nbsp;·&nbsp;
-  <a href="https://github.com/Cosmic-Game-studios/OxiginDB/releases/download/v0.1.1-pre-preview/OxiginDB-0.1.1-pre-preview-Windows-x64.zip"><strong>Download for Windows x64</strong></a> &nbsp;·&nbsp;
+  <strong>v0.2.0 · Pre-Preview</strong> &nbsp;·&nbsp;
+  <a href="https://github.com/Cosmic-Game-studios/OxiginDB/releases/download/v0.2.0-pre-preview/OxiginDB-0.2.0-pre-preview-Windows-x64.zip"><strong>Download for Windows x64</strong></a> &nbsp;·&nbsp;
   <a href="#build-from-source">Build from source</a> &nbsp;·&nbsp;
   <a href="docs/Architecture.md">Architecture</a> &nbsp;·&nbsp;
   <a href="LICENSE">MIT license</a>
 </p>
 
-**OxiginDB** stores SQL tables, JSON documents and expiring key-value pairs in one local file. Explore an order history in your browser, chart sales in the desktop app or embed the same engine directly in a Rust program.
+**OxiginDB** stores SQL tables, JSON documents, expiring keys and vector collections in one local file. Explore an order history in your browser, chart sales in the desktop app or embed the same engine directly in a Rust program.
 
 > [!WARNING]
 > **Pre-Preview · Before alpha.** Expect bugs, including possible incorrect query results or data loss. There is no stable release yet. Use disposable test data only. The file format may change, and the database must fit in memory.
@@ -21,17 +21,30 @@ If OxiginDB would help you, **[tell me what you would use it for](https://github
 
 — [Cosmic-Game-studios](https://github.com/Cosmic-Game-studios), creator and maintainer
 
-[![OxiginDB Web showing a join between orders and customers with the query result underneath](docs/Web-demo.png)](WEB.md)
+[![Join orders and customers in the visual query editor and inspect the SQL before running it](docs/Designer.png)](docs/Designer.md)
 
-## New in 0.1.1
+## New in 0.2.0
 
-- **Web** — Select a row number to inspect full values. Switch between queries without losing your sort order, filters or place in the results. Reopen a closed SQL tab without running it.
-- **Studio** — Press **Ctrl+K** to find a table and **Ctrl+F** to filter results. **Preview** tests a batch and rolls it back. Studio offers to save edited scripts before you close them.
-- **Engine** — Prepared reads borrow their inputs. Queries reuse index lookups. Improved diagnostics point to the line and column of syntax errors. [Read the upgrade notes](CHANGELOG.md).
+| Task | Where to start |
+| --- | --- |
+| Build a query visually | Connect two tables in the [Web visual editor](docs/Designer.md), or press **Ctrl+J** in [Studio](docs/Studio.md) for a single-table draft. Review the SQL before running it. |
+| Connect a coding agent | Create a read-only key under **Agents & API**, then [configure OxiginMCP](MCP.md). Six read tools are available by default. Three write tools require a write key and explicit opt-in. |
+| Retrieve passages for RAG | [Store vectors with text and source metadata](VECTOR.md). Bring embeddings from your model and inspect ranked matches in **Vector search**. |
+| Connect an application | Call the [local REST API](API.md) with a per-database bearer key. Import the [OpenAPI file](docs/openapi.json) into your client. |
+| Speed up recurring filters | [Automatic indexing](OPTIMIZE.md) is enabled for local databases. Check the active indexes and lookup counters in **Agents & API**. |
+| Inspect an existing MySQL database | Start [OxiginBridge](MYSQL.md) in read-only mode. Review a proposed maintenance statement for one table before accepting the risk. |
+| Remove a database | Use **Databases** in Web or the trash icon in Studio. Both move the file to a recoverable location. [Upgrade notes](CHANGELOG.md). |
+
+<details>
+<summary><strong>See ranked passages and source metadata</strong></summary>
+
+[![A three-dimensional example in Web with the closest three passages and their cosine scores](docs/Vector-search.png)](VECTOR.md)
+
+</details>
 
 ## Start here
 
-Extract the [Windows package](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.1.1-pre-preview) into a writable folder. Pick the interface you want to explore. Each works on its own.
+Extract the [Windows package](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.2.0-pre-preview) into a writable folder. Pick the interface you want to explore. The MCP process connects to the running Web server.
 
 | Interface | Start | Try this first |
 | --- | --- | --- |
@@ -82,6 +95,10 @@ Look for **Index Seek** in the plan. Open `rooms.oxdb` with **Open** in Studio t
 
 ## Performance in the Pre-Preview
 
+In 0.2.0, a selective equality query over 100,000 rows took **457.8 µs** with a scan and **11.7 µs** with a warm adaptive index, using the median of five run medians. Building the index and serving the first lookup took **3.36 ms** at the median. Changes to a table invalidate its automatic indexes. [Reproduce the measurement](OPTIMIZE.md).
+
+### Earlier release comparison
+
 We ran the same benchmark with 100,000 rows, alternating between 0.1.0 and 0.1.1 on one Windows machine. Across 15 trials per build, prepared primary-key lookups took about half the time and four-reader throughput rose by 31%.
 
 | Embedded workload | 0.1.0 | 0.1.1 |
@@ -104,7 +121,7 @@ These safeguards still leave room for mistakes in query planning, transaction ha
 
 ## Build from source
 
-Install the current stable Rust toolchain from [rustup](https://rustup.rs/). On Windows, use the MSVC toolchain with the C++ build tools and Windows SDK.
+Install the current stable Rust toolchain (1.94 or later) from [rustup](https://rustup.rs/). On Windows, use the MSVC toolchain with the C++ build tools and Windows SDK. On Linux, include the development headers for OpenSSL and pkg-config for the MySQL bridge.
 
 ```sh
 git clone https://github.com/Cosmic-Game-studios/OxiginDB.git
@@ -116,7 +133,7 @@ cargo run --release --locked --no-default-features -- --memory --file examples/q
 | --- | --- |
 | Run the browser app | `cargo run --release --locked --no-default-features --features web --bin OxiginWeb` |
 | Run the desktop app | `cargo run --release --locked --bin OxiginStudio` |
-| Build all three applications | `cargo build --release --locked` |
+| Build all five applications | `cargo build --release --locked` |
 | Run the test suite | `cargo test --release --locked` |
 | Browse the Rust API locally | `cargo doc --locked --no-default-features --no-deps --lib --open` |
 
@@ -126,6 +143,7 @@ cargo run --release --locked --no-default-features -- --memory --file examples/q
 | --- | --- | --- |
 | Understand transactions, locks and recovery | [How a query runs](docs/Architecture.md) | [Database](src/lib.rs) · [Write-ahead log](src/wal.rs) |
 | Import CSV and profile columns | [Type inference and limits](ANALYTICS.md) | [Run a profile](examples/profile.rs) |
+| Find similar documents | [Vectors and retrieval](VECTOR.md) | [Cosine search](src/vector.rs) |
 | Store JSON or expire a session key | [Documents and key-value API](MULTIMODEL.md) | [Product catalog](examples/catalog.rs) |
 | Measure insert and query latency | [Workload and results](BENCHMARK.md) | [Benchmark harness](examples/benchmark.rs) |
 

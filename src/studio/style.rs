@@ -166,6 +166,7 @@ pub enum Icon {
     Expand,
     Shrink,
     Filter,
+    Trash,
 }
 pub fn icon(ui: &Ui, x: f32, y: f32, i: Icon, col: Color32) {
     let p = ui.painter();
@@ -342,6 +343,14 @@ pub fn icon(ui: &Ui, x: f32, y: f32, i: Icon, col: Color32) {
                     (2., 6.)
                 };
                 path(&[(a * g, b * f), (a * f, b * f), (a * f, b * g)]);
+            }
+        }
+        Icon::Trash => {
+            ln(-7., -4., 7., -4.);
+            path(&[(-5., -4.), (-4., 7.), (4., 7.), (5., -4.)]);
+            path(&[(-2.5, -4.), (-2.5, -7.), (2.5, -7.), (2.5, -4.)]);
+            for a in [-1.6, 1.6] {
+                ln(a, -1., a, 4.);
             }
         }
         Icon::Filter => {

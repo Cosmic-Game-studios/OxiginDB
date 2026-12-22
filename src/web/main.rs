@@ -1,6 +1,7 @@
 //! Local browser entry point. The session cookie only contains an opaque ID.
 //! All SQL, permissions, view state and database access stay in Rust.
 
+mod api;
 mod catalog;
 mod workspace;
 
@@ -32,6 +33,7 @@ const MAX_SESSIONS: usize = 32;
 const IDLE: Duration = Duration::from_secs(3600);
 const BOOT_WINDOW: Duration = Duration::from_secs(60);
 const HELP: &str = "OxiginWeb [--db PATH] [--port 7433] [--no-open]\n\
+    OxiginWeb --generate-key   Print one new API key and exit.\n\
     Default database: Daten/Web.oxdb next to the executable. Use port 0 for an available port.";
 
 fn secret() -> Result<String, String> {
@@ -57,6 +59,7 @@ struct Active {
 }
 
 struct Server {
+    keys: api::Keys,
     db: Arc<Database>,
     catalog: catalog::Catalog,
     host: String,
@@ -85,6 +88,7 @@ impl Server {
             format!("127.0.0.1:{port}")
         };
         Ok(Arc::new(Self {
+            keys: api::Keys::default(),
             db: Arc::new(db),
             catalog: catalog::Catalog::new(path),
             origin: format!("http://{host}"),
@@ -198,6 +202,7 @@ fn one<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
 
 fn check_request(app: &Server, req: &Request) -> Result<(), StatusCode> {
     let headers = req.headers();
+    let api = req.uri().path().starts_with("/api/v1/");
     if one(headers, "host") != Some(&app.host)
         || req
             .uri()
@@ -205,18 +210,20 @@ fn check_request(app: &Server, req: &Request) -> Result<(), StatusCode> {
             .is_some_and(|a| a.as_str() != app.host)
         || (headers.contains_key("sec-fetch-site")
             && !matches!(one(headers, "sec-fetch-site"), Some("same-origin" | "none")))
-        || ((req.method() == Method::POST || headers.contains_key("origin"))
+        || ((!api && req.method() == Method::POST || headers.contains_key("origin"))
             && one(headers, "origin") != Some(&app.origin))
     {
         return Err(StatusCode::FORBIDDEN);
     }
     if req.method() == Method::POST {
+        let expected = if api {
+            "application/json"
+        } else {
+            "application/x-www-form-urlencoded"
+        };
         let form = one(headers, "content-type")
             .and_then(|s| s.split(';').next())
-            .is_some_and(|s| {
-                s.trim()
-                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-            });
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case(expected));
         if !form || headers.contains_key("content-encoding") {
             return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
@@ -235,6 +242,10 @@ fn check_request(app: &Server, req: &Request) -> Result<(), StatusCode> {
 async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
     let bootstrap = req.uri().path().starts_with("/bootstrap/");
     let mut response = match check_request(&app, &req) {
+        Err(status) if req.uri().path().starts_with("/api/v1/") => api::error(
+            status,
+            status.canonical_reason().unwrap_or("Invalid request."),
+        ),
         Err(status) => status.into_response(),
         Ok(()) => next.run(req).await,
     };
@@ -396,6 +407,31 @@ async fn handle(
                         .retain(|_, (_, s)| !Arc::ptr_eq(s, &session));
                     return Some(Err(app.set_cookie("")));
                 }
+                Some(
+                    action @ ("api_issue" | "api_revoke" | "database_trash" | "database_restore"),
+                ) => {
+                    if !session.admin {
+                        return Some(Err(StatusCode::FORBIDDEN.into_response()));
+                    }
+                    let field = |key: &str| fields.get(key).map_or("", String::as_str);
+                    let name = field("database");
+                    let result = match action {
+                        "api_issue" => app
+                            .keys
+                            .issue(&state.name, &state.db, field("scope"))
+                            .map(Some),
+                        "api_revoke" => app.keys.revoke(&state.db, field("key_id")).map(|()| None),
+                        "database_trash" if name.is_empty() || name != field("confirm") => {
+                            Err("Type the exact database name to confirm deletion.".into())
+                        }
+                        _ => app
+                            .catalog
+                            .recycle(name, action == "database_restore")
+                            .map(|()| None),
+                    };
+                    state.workspace.managed(action, result);
+                    return Some(Ok(Reply::Redirect));
+                }
                 Some(action @ ("database_create" | "database_open")) => {
                     if !session.admin {
                         return Some(Err(StatusCode::FORBIDDEN.into_response()));
@@ -418,6 +454,12 @@ async fn handle(
             }
             let name = state.name.clone();
             state.workspace.catalog(name, list);
+            if session.admin {
+                let keys = app.keys.list(&state.db);
+                state
+                    .workspace
+                    .access(&app.origin, keys, app.catalog.trashed());
+            }
         }
         let Active {
             db,
@@ -454,6 +496,7 @@ async fn handle(
 fn router(app: App) -> Router {
     Router::new()
         .route("/", get(page).post(action))
+        .route("/api/v1/{*path}", get(api::handle).post(api::handle))
         .route("/login", post(login).layer(DefaultBodyLimit::max(4096)))
         .route("/bootstrap/{code}", get(bootstrap))
         .route(
@@ -492,6 +535,10 @@ async fn run() -> Result<(), String> {
             }
             Some("--version" | "-V") => {
                 println!("OxiginDB Web {RELEASE}");
+                return Ok(());
+            }
+            Some("--generate-key") => {
+                println!("{}", secret()?);
                 return Ok(());
             }
             Some("--no-open") => open = false,
@@ -534,6 +581,7 @@ async fn run() -> Result<(), String> {
     };
     let bootstrap = open.then(secret).transpose()?;
     let app = Server::new(db, &path, port, bootstrap.clone())?;
+    app.keys.startup(&app.catalog.primary, &app.db)?;
     println!(
         "OxiginDB Web {RELEASE}\nWorkspace       {}/\nDatabase        {}\n\nKeep these tokens private. They change after restart.\nAdmin token:  {}\nViewer token: {}\n\nPress Ctrl+C to stop the server.",
         app.origin,
@@ -624,6 +672,174 @@ mod tests {
         app.lookup(&headers).unwrap()
     }
 
+    async fn api_http(
+        app: &Server,
+        path: &str,
+        key: &str,
+        body: Option<&str>,
+        extra: &str,
+    ) -> (u16, serde_json::Value) {
+        let mut socket = TcpStream::connect(&app.host).await.unwrap();
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let data = body.unwrap_or_default();
+        let req = format!(
+            "{method} /api/v1/{path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {key}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+            app.host,
+            data.len()
+        );
+        socket.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        socket.read_to_string(&mut raw).await.unwrap();
+        let (headers, reply) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("cache-control: no-store"));
+        assert!(!headers.contains("access-control-allow-origin"));
+        (
+            headers.split_whitespace().nth(1).unwrap().parse().unwrap(),
+            serde_json::from_str(reply).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn rest_scopes_apply_to_the_entire_batch_and_vectors() {
+        let app = start().await;
+        let reader = app.keys.issue("memory", &app.db, "read").unwrap();
+        let writer = app.keys.issue("memory", &app.db, "write").unwrap();
+        for bad in ["", &app.admin, &app.viewer, &secret().unwrap()] {
+            assert_eq!(api_http(&app, "schema", bad, None, "").await.0, 401);
+        }
+        assert_eq!(
+            api_http(
+                &app,
+                "schema",
+                &reader,
+                None,
+                "Origin: https://other.example\r\n"
+            )
+            .await
+            .0,
+            403
+        );
+        assert_eq!(
+            api_http(
+                &app,
+                "status",
+                &reader,
+                None,
+                &format!("Authorization: Bearer {writer}\r\n")
+            )
+            .await
+            .0,
+            401
+        );
+        let create = Some(r#"{"sql":"CREATE TABLE t(id INT); INSERT INTO t VALUES(1),(2)"}"#);
+        assert_eq!(api_http(&app, "execute", &reader, create, "").await.0, 403);
+        assert_eq!(
+            api_http(&app, "execute", &writer, create, "").await.1["affected"],
+            2
+        );
+        let mixed = Some(r#"{"sql":"SELECT * FROM t; DELETE FROM t"}"#);
+        assert_eq!(api_http(&app, "query", &reader, mixed, "").await.0, 422);
+        let query = Some(r#"{"sql":"SELECT id FROM t ORDER BY id","limit":1}"#);
+        let response = api_http(&app, "query", &reader, query, "").await.1;
+        assert_eq!(response["total"], 2);
+        assert_eq!(response["truncated"], true);
+        assert_eq!(response["rows"], serde_json::json!([[1]]));
+        let upload = Some(
+            r#"{"collection":"guide","id":"p1","embedding":[1,0],"text":"Hello","metadata":{"source":"book"}}"#,
+        );
+        assert_eq!(
+            api_http(&app, "vectors/upsert", &reader, upload, "")
+                .await
+                .0,
+            403
+        );
+        assert_eq!(
+            api_http(&app, "vectors/upsert", &writer, upload, "")
+                .await
+                .1["stored"],
+            true
+        );
+        let search = Some(r#"{"collection":"guide","embedding":[1,0],"k":1}"#);
+        assert_eq!(
+            api_http(&app, "vectors/search", &reader, search, "")
+                .await
+                .1["hits"][0]["metadata"]["source"],
+            "book"
+        );
+        let delete = Some(r#"{"collection":"guide","id":"p1"}"#);
+        assert_eq!(
+            api_http(&app, "vectors/delete", &reader, delete, "")
+                .await
+                .0,
+            403
+        );
+        assert_eq!(
+            api_http(&app, "vectors/delete", &writer, delete, "")
+                .await
+                .1["deleted"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_can_issue_once_revoke_and_restore_only_closed_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = start_with_path(&dir.path().join("Main.oxdb")).await;
+        let login = send(&app, "/bootstrap/once", "", None).await;
+        let a = cookie(&login);
+        let post = |action: &str| {
+            format!(
+                "csrf={}&action={action}",
+                session(&app, a).state.lock().unwrap().csrf
+            )
+        };
+        send(&app, "/", a, Some(&post("database_create&database=Test"))).await;
+        send(&app, "/", a, Some(&post("api_issue&scope=read"))).await;
+        let page = send(&app, "/", a, None).await;
+        let key = page
+            .split_once("data-new-key>")
+            .unwrap()
+            .1
+            .split('<')
+            .next()
+            .unwrap();
+        assert_eq!(key.len(), 64);
+        assert!(!send(&app, "/", a, None).await.contains(key));
+        let id = app
+            .keys
+            .list(&session(&app, a).state.lock().unwrap().db)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .id;
+        send(&app, "/", a, Some(&post("database_open&database=Main"))).await;
+        assert_eq!(
+            api_http(&app, "status", key, None, "").await.1["database"],
+            "Test"
+        );
+        let revoke = format!("api_revoke&key_id={id}");
+        send(&app, "/", a, Some(&post(&revoke))).await;
+        let trash = "database_trash&database=Test&confirm=Test";
+        send(&app, "/", a, Some(&post(trash))).await;
+        assert!(app.catalog.trashed().unwrap().is_empty());
+        send(&app, "/", a, Some(&post("database_open&database=Test"))).await;
+        send(&app, "/", a, Some(&post(&revoke))).await;
+        assert_eq!(api_http(&app, "status", key, None, "").await.0, 401);
+        send(&app, "/", a, Some(&post("database_open&database=Main"))).await;
+        send(
+            &app,
+            "/",
+            a,
+            Some(&post("database_trash&database=Test&confirm=other")),
+        )
+        .await;
+        assert!(app.catalog.trashed().unwrap().is_empty());
+        send(&app, "/", a, Some(&post(trash))).await;
+        assert_eq!(app.catalog.trashed().unwrap(), ["Test"]);
+        send(&app, "/", a, Some(&post("database_restore&database=Test"))).await;
+        assert_eq!(app.catalog.names().unwrap(), ["Test"]);
+    }
+
     #[tokio::test]
     async fn database_creation_is_persistent_session_scoped_and_admin_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -639,7 +855,14 @@ mod tests {
         assert!(admin_home.contains(RELEASE) && admin_home.contains("New database"));
         let viewer_home = send(&app, "/", v, None).await;
         assert!(viewer_home.contains(RELEASE) && !viewer_home.contains("New database"));
-        for action in ["database_create", "database_open"] {
+        for action in [
+            "database_create",
+            "database_open",
+            "database_trash",
+            "database_restore",
+            "api_issue",
+            "api_revoke",
+        ] {
             let body = format!("csrf={}&action={action}&database=Example", csrf(v));
             assert!(
                 send(&app, "/", v, Some(&body))

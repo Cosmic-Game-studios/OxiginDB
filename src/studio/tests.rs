@@ -1,5 +1,89 @@
 use super::*;
 
+#[test]
+fn builder_filters_do_not_edit_the_underlying_tab() {
+    let mut h = Harness::new();
+    h.app.set_language(Lang::En);
+    h.key(Modifiers::COMMAND, Key::T);
+    h.frame(vec![Event::Text("SELECT 1".into())]);
+    let count = h.app.tabs.len();
+    h.key(Modifiers::COMMAND, Key::J);
+    h.frame(vec![Event::Text("ignored".into())]);
+    assert_eq!(h.tab().text, "SELECT 1");
+    let click = |h: &mut Harness, name: &str| {
+        let output = h.ctx.run(
+            RawInput {
+                screen_rect: Some(rect(0., 0., 1320., 850.)),
+                ..Default::default()
+            },
+            |ctx| h.app.show(ctx),
+        );
+        let pos = output
+            .shapes
+            .into_iter()
+            .find_map(|s| match s.shape {
+                Shape::Text(t) if t.galley.text() == name => Some(t.pos + t.galley.size() / 2.),
+                _ => None,
+            })
+            .unwrap();
+        h.click(pos.x, pos.y);
+    };
+    click(&mut h, "Add filter");
+    // The sample's first column is an integer. A blank numeric filter
+    // must keep the action disabled.
+    click(&mut h, "Open in editor");
+    assert!(h.app.builder.is_some());
+    click(&mut h, "Cancel");
+    assert!(h.app.builder.is_none());
+    assert_eq!(h.app.tabs.len(), count);
+    assert_eq!(h.tab().text, "SELECT 1");
+}
+
+#[test]
+fn builder_opens_a_draft_in_both_languages() {
+    for lang in [Lang::En, Lang::De] {
+        let mut h = Harness::new();
+        h.app.set_language(lang);
+        let count = h.app.tabs.len();
+        h.key(Modifiers::COMMAND, Key::J);
+        assert!(h.app.builder.is_some());
+        for (w, height) in [(880., 590.), (1320., 850.)] {
+            let screen = rect(0., 0., w, height);
+            let mut draw = || {
+                h.ctx.run(
+                    RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| h.app.show(ctx),
+                )
+            };
+            let _ = draw();
+            let pos = draw()
+                .shapes
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    Shape::Text(t)
+                        if t.galley.text() == lang.text("Open in editor", "Im Editor öffnen") =>
+                    {
+                        let r = Rect::from_min_size(t.pos, t.galley.size());
+                        assert!(screen.contains_rect(r));
+                        Some(r.center())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            if w > 1000. {
+                h.click(pos.x, pos.y);
+            }
+        }
+        assert!(h.app.builder.is_none());
+        assert_eq!(h.app.tabs.len(), count + 1);
+        assert!(h.tab().dirty && h.tab().text.contains("LIMIT 100;"));
+        assert!(h.tab().result.is_none() && h.app.pending.is_none());
+    }
+}
+
 struct Harness {
     app: Studio,
     ctx: Context,

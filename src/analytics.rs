@@ -9,7 +9,10 @@ impl Database {
     /// Validate and infer before taking the write lock. No CSV data becomes SQL text.
     pub fn import_csv(&self, table: &str, csv: &str) -> Result<QueryResult, String> {
         let name = identifier(table, "Table name")?;
-        if matches!(name.as_str(), "__oxigin_kv_v1" | "__oxigin_documents_v1") {
+        if matches!(
+            name.as_str(),
+            "__oxigin_kv_v1" | "__oxigin_documents_v1" | "__oxigin_vectors_v1"
+        ) {
             return Err(format!(
                 "Table name '{name}' is reserved for an internal store."
             ));
@@ -482,7 +485,11 @@ mod tests {
             assert!(db.schema().unwrap().tables.is_empty());
         }
         assert!(db.import_csv("", "a\n1").is_err());
-        for name in ["__oxigin_kv_v1", "__OXIGIN_DOCUMENTS_V1"] {
+        for name in [
+            "__oxigin_kv_v1",
+            "__OXIGIN_DOCUMENTS_V1",
+            "__OXIGIN_VECTORS_V1",
+        ] {
             assert!(
                 db.import_csv(name, "id\n1")
                     .unwrap_err()

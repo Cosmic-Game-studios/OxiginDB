@@ -83,15 +83,27 @@ fn points(
     Ok(())
 }
 
-fn filters(db: &Database, label: &str) -> Result<(), String> {
+fn filters(db: &Database, label: &str, expected: &str) -> Result<(), String> {
     let mut samples = Vec::with_capacity(FILTERS);
+    // A compound predicate forces the scan control without mutating the
+    // database. The isolated benchmark in optimize.rs uses identical SQL.
+    let tail = if expected == "Table Scan" {
+        " AND 1=1"
+    } else {
+        ""
+    };
     for (i, sensor) in keys(SENSORS).take(8 + FILTERS).enumerate() {
-        let sql = format!("SELECT id, val FROM readings WHERE sensor = {sensor}");
+        let sql = format!("SELECT id, val FROM readings WHERE sensor = {sensor}{tail}");
         let (mut result, elapsed) = timed(db, &sql)?;
-        if i == 0 {
+        if i == 8 {
             println!("{label:<26} {}", result.plan);
         }
         if i >= 8 {
+            assert!(
+                result.plan.starts_with(expected),
+                "Unexpected plan: {}",
+                result.plan
+            );
             samples.push(elapsed);
         }
         // SQL does not require the two paths to return rows in the same order.
@@ -166,13 +178,14 @@ fn trial() -> Result<(), String> {
     points("Prepared primary key", &queries, |id, _| {
         prepared.execute(&db, &[Value::Int(id as i64)])
     })?;
-    filters(&db, "Without secondary index")?;
+    filters(&db, "Table scan control", "Table Scan")?;
+    filters(&db, "Warm automatic index", "Adaptive Index Seek")?;
     let (_, build) = timed(&db, "CREATE INDEX by_sensor ON readings(sensor)")?;
     println!(
         "Build secondary index      {:.2} ms",
         build.as_secs_f64() * 1000.0
     );
-    filters(&db, "With secondary index")?;
+    filters(&db, "With secondary index", "Index Seek")?;
     throughput(&db, &queries, 1)?;
     throughput(&db, &queries, 4)?;
     let mut writes = Vec::with_capacity(SINGLE_WRITES);

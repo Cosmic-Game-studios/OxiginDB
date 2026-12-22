@@ -1,0 +1,1243 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "OxiginDB local HTTP API",
+    "version": "0.2.0-pre-preview",
+    "description": "OxiginWeb serves this API on loopback. Each bearer key grants read or write access to one database. Write access includes read access. GET requests have no body. POST requests require application/json. Query strings are rejected. Request bodies and serialized success responses are each limited to 1 MiB."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:7433/api/v1",
+      "description": "Default local OxiginWeb address. Adjust the port to match the server."
+    }
+  ],
+  "security": [
+    {
+      "BearerKey": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "Database"
+    },
+    {
+      "name": "SQL"
+    },
+    {
+      "name": "Vectors"
+    }
+  ],
+  "paths": {
+    "/status": {
+      "get": {
+        "operationId": "getStatus",
+        "tags": [
+          "Database"
+        ],
+        "summary": "Identify the active grant",
+        "description": "Returns the database name, access level and running release. The bearer key selects the database.",
+        "x-required-access": "read",
+        "responses": {
+          "200": {
+            "description": "Request completed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Busy"
+          }
+        }
+      }
+    },
+    "/schema": {
+      "get": {
+        "operationId": "getSchema",
+        "tags": [
+          "Database"
+        ],
+        "summary": "Inspect the database schema",
+        "description": "Lists tables, columns, primary keys and explicitly created indexes. Reserved storage tables may appear here.",
+        "x-required-access": "read",
+        "responses": {
+          "200": {
+            "description": "Request completed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Schema"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Busy"
+          }
+        }
+      }
+    },
+    "/optimization": {
+      "get": {
+        "operationId": "getOptimization",
+        "tags": [
+          "Database"
+        ],
+        "summary": "Inspect automatic indexes",
+        "description": "Returns the current in-memory adaptive indexes and their usage counters.",
+        "x-required-access": "read",
+        "responses": {
+          "200": {
+            "description": "Request completed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Optimization"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Busy"
+          }
+        }
+      }
+    },
+    "/query": {
+      "post": {
+        "operationId": "query",
+        "tags": [
+          "SQL"
+        ],
+        "summary": "Run read-only SQL",
+        "description": "Every statement must be read-only. Returns the last result with a separate response row limit. Either key scope can call this endpoint.",
+        "x-required-access": "read",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueryRequest"
+              },
+              "example": {
+                "sql": "SHOW TABLES",
+                "limit": 20
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Request completed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueryResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Busy"
+          }
+        }
+      }
+    },
+    "/execute": {
+      "post": {
+        "operationId": "execute",
+        "tags": [
+          "SQL"
+        ],
+        "summary": "Execute a SQL change",
+        "description": "Requires a write key. The server executes the batch as one transaction and returns the final statement's affected count and plan. A read-only batch must use /query.",
+        "x-required-access": "write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExecuteRequest"
+              },
+              "example": {
+                "sql": "CREATE TABLE api_notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL)"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Request completed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Execution"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Busy"
+          }
+        }
+      }
+    },
+    "/vectors": {
+      "get": {
+        "operationId": "listVectors",
+        "tags": [
+          "Vectors"
+        ],
+        "summary": "List vector collections",
+        "description": "Lists the names, dimensions and record counts of current collections.",
+        "x-required-access": "read",
+        "responses": {
+          "200": {
+            "description": "Request completed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Collections"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Busy"
+          }
+        }
+      }
+    },
+    "/vectors/search": {
+      "post": {
+        "operationId": "searchVectors",
+        "tags": [
+          "Vectors"
+        ],
+        "summary": "Search by cosine similarity",
+        "description": "Provide an embedding generated with the same model used for the stored records. Searches the named collection exhaustively.",
+        "x-required-access": "read",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VectorSearch"
+              },
+              "example": {
+                "collection": "manual-demo",
+                "embedding": [
+                  0.2,
+                  0.9,
+                  0
+                ],
+                "k": 2
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Request completed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Busy"
+          }
+        }
+      }
+    },
+    "/vectors/upsert": {
+      "post": {
+        "operationId": "upsertVector",
+        "tags": [
+          "Vectors"
+        ],
+        "summary": "Insert or replace a vector record",
+        "description": "Requires a write key. Replaces all data at this collection and ID. The first record establishes the collection dimension.",
+        "x-required-access": "write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VectorUpsert"
+              },
+              "example": {
+                "collection": "manual-demo",
+                "id": "p8-b",
+                "embedding": [
+                  0,
+                  1,
+                  0
+                ],
+                "text": "Choose Export to save a copy.",
+                "metadata": {
+                  "source": "guide.pdf",
+                  "page": 8
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Request completed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stored"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Busy"
+          }
+        }
+      }
+    },
+    "/vectors/delete": {
+      "post": {
+        "operationId": "deleteVector",
+        "tags": [
+          "Vectors"
+        ],
+        "summary": "Remove a vector record",
+        "description": "Requires a write key. Returns whether the record existed at deletion time.",
+        "x-required-access": "write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VectorDelete"
+              },
+              "example": {
+                "collection": "manual-demo",
+                "id": "p8-b"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Request completed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Deletion"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/Busy"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "BearerKey": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "64 hexadecimal characters",
+        "description": "Use an API key from Agents & API or the startup environment. Browser session credentials are separate."
+      }
+    },
+    "schemas": {
+      "Status": {
+        "type": "object",
+        "required": [
+          "database",
+          "scope",
+          "release"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "database": {
+            "type": "string",
+            "description": "Database bound to the bearer key."
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "read",
+              "write"
+            ]
+          },
+          "release": {
+            "type": "string"
+          }
+        }
+      },
+      "Schema": {
+        "type": "object",
+        "required": [
+          "tables",
+          "bytes"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "tables": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Table"
+            }
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Current database log length in bytes."
+          }
+        }
+      },
+      "Table": {
+        "type": "object",
+        "required": [
+          "name",
+          "rows",
+          "columns",
+          "indexes"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "rows": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "columns": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Column"
+            }
+          },
+          "indexes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Index"
+            }
+          }
+        }
+      },
+      "Column": {
+        "type": "object",
+        "required": [
+          "name",
+          "type",
+          "primary",
+          "nullable"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "INTEGER",
+              "REAL",
+              "TEXT",
+              "BOOLEAN"
+            ]
+          },
+          "primary": {
+            "type": "boolean"
+          },
+          "nullable": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Index": {
+        "type": "object",
+        "required": [
+          "name",
+          "column",
+          "unique"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "column": {
+            "type": "string"
+          },
+          "unique": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Optimization": {
+        "type": "object",
+        "required": [
+          "indexes"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "indexes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AdaptiveIndex"
+            }
+          }
+        }
+      },
+      "AdaptiveIndex": {
+        "type": "object",
+        "required": [
+          "table",
+          "column",
+          "rows",
+          "hits"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "table": {
+            "type": "string"
+          },
+          "column": {
+            "type": "string"
+          },
+          "rows": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of rows at index construction."
+          },
+          "hits": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Queries that used this index, including lookups with no matches."
+          }
+        }
+      },
+      "Sql": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 131072,
+        "description": "One or more SQL statements. The server enforces a maximum of 131,072 UTF-8 bytes after JSON decoding. Use SQL LIMIT to bound the actual result."
+      },
+      "QueryRequest": {
+        "type": "object",
+        "required": [
+          "sql"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "sql": {
+            "$ref": "#/components/schemas/Sql"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "default": 100,
+            "description": "Number of result rows to serialize after SQL execution."
+          }
+        }
+      },
+      "Scalar": {
+        "type": [
+          "string",
+          "number",
+          "boolean",
+          "null"
+        ],
+        "description": "A SQL cell. INTEGER maps to an integer JSON number and REAL to a floating-point JSON number. Use a decoder that preserves signed 64-bit integers."
+      },
+      "QueryResult": {
+        "type": "object",
+        "required": [
+          "columns",
+          "rows",
+          "total",
+          "truncated",
+          "plan"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "columns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/Scalar"
+              }
+            },
+            "maxItems": 1000,
+            "description": "Rows are arrays of cells in column order."
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Row count from the last statement, after SQL LIMIT and before the API limit."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True when total exceeds the API row limit."
+          },
+          "plan": {
+            "type": "string"
+          }
+        }
+      },
+      "ExecuteRequest": {
+        "type": "object",
+        "required": [
+          "sql"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "sql": {
+            "$ref": "#/components/schemas/Sql"
+          }
+        }
+      },
+      "Execution": {
+        "type": "object",
+        "required": [
+          "affected",
+          "plan"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "affected": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Affected row count on the final result. Counts from a batch are not summed."
+          },
+          "plan": {
+            "type": "string"
+          }
+        }
+      },
+      "Collections": {
+        "type": "object",
+        "required": [
+          "collections"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "collections": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Collection"
+            }
+          }
+        }
+      },
+      "Collection": {
+        "type": "object",
+        "required": [
+          "name",
+          "dimensions",
+          "count"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "Case-sensitive. At least one non-whitespace character is required."
+          },
+          "dimensions": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4096
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "Embedding": {
+        "type": "array",
+        "items": {
+          "type": "number",
+          "format": "float"
+        },
+        "minItems": 1,
+        "maxItems": 4096,
+        "contains": {
+          "type": "number",
+          "not": {
+            "const": 0
+          }
+        },
+        "description": "At least one component must be nonzero after conversion to finite 32-bit floating-point values. The length must match the collection dimension."
+      },
+      "VectorSearch": {
+        "type": "object",
+        "required": [
+          "collection",
+          "embedding"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "Case-sensitive. At least one non-whitespace character is required."
+          },
+          "embedding": {
+            "$ref": "#/components/schemas/Embedding"
+          },
+          "k": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 5
+          }
+        }
+      },
+      "SearchResult": {
+        "type": "object",
+        "required": [
+          "hits"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "hits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Hit"
+            },
+            "maxItems": 100,
+            "description": "Sorted by decreasing cosine similarity, then by ascending ID. Missing collections yield an empty array."
+          }
+        }
+      },
+      "Hit": {
+        "type": "object",
+        "required": [
+          "id",
+          "score",
+          "text",
+          "metadata"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "Case-sensitive. At least one non-whitespace character is required."
+          },
+          "score": {
+            "type": "number",
+            "format": "double",
+            "minimum": -1,
+            "maximum": 1
+          },
+          "text": {
+            "type": "string"
+          },
+          "metadata": {
+            "description": "Original JSON metadata. API upserts accept objects. The embedded Rust API can store any JSON value."
+          }
+        }
+      },
+      "VectorUpsert": {
+        "type": "object",
+        "required": [
+          "collection",
+          "id",
+          "embedding",
+          "text"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "Case-sensitive. At least one non-whitespace character is required."
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "Case-sensitive. At least one non-whitespace character is required."
+          },
+          "embedding": {
+            "$ref": "#/components/schemas/Embedding"
+          },
+          "text": {
+            "type": "string"
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": true,
+            "default": {},
+            "description": "Maximum nesting depth is 120 levels. Replacing a record also replaces metadata."
+          }
+        }
+      },
+      "Stored": {
+        "type": "object",
+        "required": [
+          "stored"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "stored": {
+            "type": "boolean",
+            "const": true
+          }
+        }
+      },
+      "VectorDelete": {
+        "type": "object",
+        "required": [
+          "collection",
+          "id"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "Case-sensitive. At least one non-whitespace character is required."
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "Case-sensitive. At least one non-whitespace character is required."
+          }
+        }
+      },
+      "Deletion": {
+        "type": "object",
+        "required": [
+          "deleted"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "deleted": {
+            "type": "boolean",
+            "description": "False when the requested record did not exist."
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "Message for the caller. Use the HTTP status code for control flow."
+          }
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "Unexpected query string or a nonempty GET body.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "A single valid Authorization header with a bearer key is required.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "headers": {
+          "WWW-Authenticate": {
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "Bearer"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "The host or origin check failed, or this operation requires write access.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Unknown API operation.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "MethodNotAllowed": {
+        "description": "This operation does not accept that HTTP method.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "The request body exceeded 1 MiB or could not be read.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "UnsupportedMediaType": {
+        "description": "Send uncompressed application/json for POST requests.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "UnprocessableEntity": {
+        "description": "Invalid JSON, unexpected fields, wrong SQL endpoint, database error, invalid vector or serialized response larger than 1 MiB.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "InternalError": {
+        "description": "The database task was interrupted. Verify the database state before retrying a write.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Busy": {
+        "description": "All database workers are busy. Retry later.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Timeout": {
+        "description": "Send the request body within 10 seconds.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    }
+  }
+}

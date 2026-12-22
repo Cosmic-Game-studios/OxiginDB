@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![allow(non_snake_case)]
+mod builder;
 mod chart;
 mod complete;
 mod editor;
@@ -9,6 +10,7 @@ mod sidebar;
 mod style;
 #[cfg(test)]
 mod tests;
+mod trash;
 use eframe::egui::*;
 use oxigindb::{Database, QueryResult, RELEASE, Schema, SqlBatch, Statement, Value};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
@@ -277,6 +279,7 @@ struct Studio {
     fraction: Option<f32>,
     full: bool,
     help: bool,
+    builder: Option<builder::Builder>,
     focus: bool,
     notice: Option<(String, Instant)>,
 }
@@ -319,6 +322,7 @@ impl Studio {
             fraction: None,
             full: false,
             help: false,
+            builder: None,
             focus: false,
             notice: None,
         };
@@ -328,6 +332,7 @@ impl Studio {
             Ok("chart") if s.tabs.len() > 1 => s.active = 1,
             Ok("plan") => s.tabs[0].view = View::Plan,
             Ok("help") => s.help = true,
+            Ok("builder") => s.builder_example(),
             _ => {}
         }
         s
@@ -656,6 +661,10 @@ impl Studio {
     }
     fn shortcuts(&mut self, ctx: &Context) {
         let ctrl = |k| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, k));
+        if ctrl(Key::J) {
+            self.open_builder();
+            return;
+        }
         if ctrl(Key::W) {
             self.close_tab(self.active);
             return;
@@ -777,7 +786,7 @@ impl Studio {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             }
         }
-        if !self.help {
+        if !self.help && self.builder.is_none() {
             self.shortcuts(ctx);
         }
         CentralPanel::default()
@@ -837,6 +846,8 @@ impl Studio {
             });
         if self.help {
             self.help_modal(ctx);
+        } else if self.builder.is_some() {
+            self.builder_modal(ctx);
         }
         #[cfg(feature = "screenshot")]
         if let Ok(path) = std::env::var("OXIGIN_SCREENSHOT") {

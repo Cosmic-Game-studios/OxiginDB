@@ -14,9 +14,17 @@ The program runs three trials. Each trial creates a database in a new temporary 
 
 For a repeatable comparison, keep the Rust toolchain, build profile, temporary storage and background load consistent. Record the source revision, `rustc -Vv` output and all three trials. Check the printed query plans before comparing timings.
 
-## Comparing 0.1.1 and 0.1.0 Pre-Preview
+## Automatic indexes in 0.2.0 Pre-Preview
 
-The two versions ran in five pairs on the same Windows x64 machine with an AMD Ryzen 7 9700X and Rust 1.99.1. Each pair alternated which build ran first. Each executable ran the same [harness](examples/benchmark.rs) three times per pair. All result checks passed. The values below are medians across the resulting 15 trials per build. P50 and P95 columns summarize each trial separately before taking the median. [Download all 30 trials](benchmarks/pre-preview-0.1.1.csv).
+The current example checks three sensor query plans. The scan control adds `AND 1=1` to keep the predicate outside automatic indexing. Evaluating this extra expression costs time. Use the [isolated benchmark](OPTIMIZE.md) for a comparison with identical prepared SQL, including the cost of constructing the automatic index.
+
+```sh
+cargo test --release --locked --no-default-features --lib optimize::tests::adaptive_benchmark -- --ignored --nocapture
+```
+
+## Historical comparison of 0.1.1 and 0.1.0 Pre-Preview
+
+The two versions ran in five pairs on the same Windows x64 machine with an AMD Ryzen 7 9700X and Rust 1.99.1. Each pair alternated which build ran first. Each executable ran the same historical harness three times per pair. All result checks passed. The values below are medians across the resulting 15 trials per build. P50 and P95 columns summarize each trial separately before taking the median. [Download all 30 trials](benchmarks/pre-preview-0.1.1.csv).
 
 | Read workload | 0.1.0 | 0.1.1 |
 | --- | ---: | ---: |
@@ -67,7 +75,7 @@ The harness uses `std::time::Instant` for elapsed time. Individual timings exclu
 
 1. **Bulk insert and recovery.** One multi-row `INSERT` writes IDs 0 through 99,999 into a table with an integer primary key. Each row has `sensor = id % 1000`, `val = (id * 17 + 3) % 4096` and `status = 'ok'`. The timer starts after table creation. The harness closes the database, times reopening it, then verifies the row count. The operating system's file cache stays enabled.
 2. **Point lookups.** Two passes use the same fixed-seed sequence of IDs, each with 500 warm-up queries and 10,000 timed queries. The first passes SQL text to `Database::execute`. The second prepares `SELECT val FROM readings WHERE id = ?` once before timing and binds an integer on each call. The [prepared statement](src/prepared.rs) reuses the parsed syntax tree. Both passes check every returned value.
-3. **Secondary index.** Each pass runs eight warm-up queries and 128 timed queries of the form `SELECT id, val FROM readings WHERE sensor = 42`. The sensor IDs vary in the same order across passes. Between passes the program times `CREATE INDEX by_sensor ON readings(sensor)`. It sorts and checks every result after timing.
+3. **Secondary index.** Each pass runs eight warm-up queries and 128 timed queries of the form `SELECT id, val FROM readings WHERE sensor = 42`. The sensor IDs vary in the same order across passes. In 0.2.0 the scan control adds the extra condition described above. A second pass lets the automatic index warm up. The program then times `CREATE INDEX by_sensor ON readings(sensor)` and runs the final pass with the explicit index. It checks every measured plan and sorts and validates every result after timing.
 4. **Read throughput.** One thread executes 100,000 primary-key queries. Four threads then split the same 100,000 queries evenly against one shared database. Both runs use SQL text. The elapsed time includes thread startup, result checks and joining the threads. No writes run concurrently.
 5. **Individual commits.** With both indexes in place, the benchmark inserts 32 more rows in separate transactions. After reopening the database again, it checks the row count and retrieves the last inserted row through a sensor filter. With 32 samples, P95 is the second-largest observation.
 

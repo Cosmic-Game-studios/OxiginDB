@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<evaluation>
+  <qa_pair>
+    <question>Inspect the shop schema. Rank customers by total euros for paid orders only. Resolve the winning customer against the customer records and return only their city, preserving accents.</question>
+    <answer>Köln</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Look up shipped order IDs and their item quantities. Resolve each buyer's city and aggregate shipped units across all customers per city. Which city received the most units? Return the city only.</question>
+    <answer>Berlin</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>For orders still open, total the number of units by product using the order lines. Look up the catalog name of the product with the largest outstanding quantity. Give only the name.</question>
+    <answer>Wanduhr Lino</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Find the highest individual paid invoice amount. Among invoices tied for that amount, take the most recent date, then look up its buyer. Give only the full customer name.</question>
+    <answer>Theo Koch</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Match all canceled orders to their products. Rank the products by total canceled euro value across the entire period, then resolve the winner in the catalog. Return only the product name.</question>
+    <answer>Stehleuchte Vale</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Identify the customer IDs for each city, then calculate total canceled invoice value by city. Return only the largest city total in euros with two decimal places and no currency symbol.</question>
+    <answer>569.70</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Identify all Berlin customers, collect only their paid and shipped orders and match these to the line items. What is the total quantity of the most frequently purchased product by units? Return just the integer.</question>
+    <answer>8</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>For paid orders in November 2026 only, join the orders to their line items and rank products by revenue in euros. Look up the leading item in the catalog. Give only the full product name.</question>
+    <answer>Regal Esche</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Identify all customers with open orders in November 2026, then sum those open order amounts across customers by city. Which city has the greatest outstanding value? Return its name only.</question>
+    <answer>Stuttgart</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Find order lines of exactly three units, restrict these to shipped orders, then look up the buyer of the most recent qualifying shipment by order date. Return only the buyer's full name.</question>
+    <answer>Ida Larsen</answer>
+  </qa_pair>
+</evaluation>

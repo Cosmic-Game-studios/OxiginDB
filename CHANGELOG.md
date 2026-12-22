@@ -1,5 +1,24 @@
 # Release history
 
+## [v0.2.0 · Pre-Preview](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.2.0-pre-preview)
+
+### Visual SQL, automatic indexing and agent tools
+
+- **Visual queries** connect two tables in Web or create a filtered draft with Ctrl+J in Studio. Inspect the generated SQL before running it.
+- **Automatic indexes** speed up recurring selective filters on eligible local tables. The [paired benchmark](OPTIMIZE.md) reports 457.8 µs per scan and 11.7 µs per warm lookup across five runs. Construction and the first lookup took 3.36 ms at the median.
+- **Agent access** includes nine [REST operations](API.md) and a local [MCP server](MCP.md). Generate a database-specific read key in **Agents & API**. Write tools require explicit opt-in and a write key.
+- **Vector search** stores text, caller-supplied embeddings and source metadata. Exact cosine ranking supports retrieval for RAG.
+- **Recoverable deletion** moves closed databases to local trash. Web protects the startup database and any database with active sessions or keys.
+- **MySQL Bridge** reads metadata by default. Maintenance requires a specific table, operation and two confirmation flags. The MySQL integration was tested against a simulated server. Test a disposable copy before considering maintenance.
+
+#### Getting started
+
+Extract the Windows x64 ZIP to a writable folder and run `OxiginWeb.exe` or `OxiginStudio.exe`. The archive also includes the console, benchmark, MCP and MySQL Bridge executables, source, guides and OpenAPI file.
+
+**Pre-Preview · Before alpha.** Use disposable test data. Back up files and managed database folders before upgrading. No migration is required for the tested 0.1.1 sample. Production use and long-term compatibility are unsupported. Future development depends on community interest.
+
+[Windows x64 download](https://github.com/Cosmic-Game-studios/OxiginDB/releases/download/v0.2.0-pre-preview/OxiginDB-0.2.0-pre-preview-Windows-x64.zip)
+
 ## [v0.1.1 · Pre-Preview](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.1.1-pre-preview)
 
 ### Faster reads and safer editing

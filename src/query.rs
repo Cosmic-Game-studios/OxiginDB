@@ -321,6 +321,7 @@ struct Scan<'a> {
     predicate: Option<Predicate<'a>>,
     seek: Option<Seek<'a>>,
     primary_desc: Option<bool>,
+    adaptive: Option<crate::optimize::Candidates>,
 }
 
 impl<'a> Scan<'a> {
@@ -338,6 +339,7 @@ impl<'a> Scan<'a> {
             predicate,
             seek,
             primary_desc: None,
+            adaptive: None,
         })
     }
 
@@ -364,9 +366,34 @@ impl<'a> Scan<'a> {
             .is_none_or(|p| p.evaluate(row) == Some(true))
     }
 
+    fn try_adaptive(&mut self, explain: bool) {
+        let Some(predicate) = self.predicate.as_ref() else {
+            return;
+        };
+        let Some((col, value)) = predicate.equality() else {
+            return;
+        };
+        if *value == Value::Null && !matches!(predicate, Predicate::IsNull(..)) {
+            return;
+        }
+        let key = key_for(value, self.table.columns[col].ty);
+        self.adaptive = self.table.adaptive.lookup(self.table, col, &key, explain);
+    }
+
     // Dispatch once before the scan. Normalizing the search key up front
     // preserves mixed INTEGER/REAL comparison semantics without per-row casts.
     fn visit_table(&self, mut emit: impl FnMut(Record<'a>) -> bool) {
+        if let Some(candidates) = &self.adaptive {
+            for id in candidates.ids() {
+                let record = Record(&self.table.rows[&id], &[]);
+                // Hashes only select candidates. Recheck the original SQL
+                // comparison before LIMIT, aggregation, or projecting a row.
+                if self.accepts(record) && !emit(record) {
+                    break;
+                }
+            }
+            return;
+        }
         let mut rows = self.table.rows.values();
         let Some(predicate) = &self.predicate else {
             rows.all(|row| emit(Record(row, &[])));
@@ -383,11 +410,22 @@ impl<'a> Scan<'a> {
             return;
         }
         let key = key_for(value, self.table.columns[col].ty);
-        match key.as_ref() {
-            Value::Int(n) => rows
-                .all(|row| !matches!(row[col], Value::Int(x) if x == *n) || emit(Record(row, &[]))),
-            key => rows.all(|row| row[col] != *key || emit(Record(row, &[]))),
+        let mut hits = 0;
+        let mut matched = |row| {
+            hits += 1;
+            emit(Record(row, &[]))
         };
+        let complete = match key.as_ref() {
+            Value::Int(n) => {
+                rows.all(|row| !matches!(row[col], Value::Int(x) if x == *n) || matched(row))
+            }
+            key => rows.all(|row| row[col] != *key || matched(row)),
+        };
+        if complete {
+            self.table
+                .adaptive
+                .observe(col, self.table.rows.len(), hits);
+        }
     }
 
     // A single index predicate already has the exact cardinality. A second
@@ -878,6 +916,14 @@ fn describe(
                     seek.ids.len()
                 ),
             );
+        } else if let Some(candidates) = &scan.adaptive {
+            step(
+                "Adaptive Index Seek",
+                format_args!(
+                    "{}.{} · in memory · verify matching rows",
+                    q.from.table, scan.table.columns[candidates.col].name
+                ),
+            );
         } else if let Some(desc) = scan.primary_desc {
             let direction = if desc { "DESC" } else { "ASC" };
             step(
@@ -1039,6 +1085,13 @@ pub(crate) fn select_bound(
     {
         scan.primary_desc = Some(*desc);
         out.order.clear();
+    }
+    if join.is_none()
+        && scan.seek.is_none()
+        && scan.primary_desc.is_none()
+        && query.limit != Some(0)
+    {
+        scan.try_adaptive(explain);
     }
     let fast_count =
         if join.is_none() && out.groups.is_empty() && out.fields.iter().all(|f| f.col.is_none()) {

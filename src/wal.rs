@@ -260,6 +260,17 @@ impl Wal {
     }
 }
 
+/// Validate framing and checksums from the start of an exclusively locked
+/// file. Leaves incomplete trailing records untouched and refuses the move.
+pub fn validate_locked(mut file: &File) -> Result<(), String> {
+    std::io::Seek::rewind(&mut file).map_err(io_error)?;
+    let size = file.metadata().map_err(io_error)?.len();
+    if recover(file, size, |_| Ok(()))? != size {
+        return Err("Incomplete database file. Recover and back up the database first.".into());
+    }
+    Ok(())
+}
+
 fn recover(
     file: &File,
     size: u64,

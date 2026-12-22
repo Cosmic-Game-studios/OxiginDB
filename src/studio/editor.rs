@@ -5,7 +5,7 @@ impl Studio {
         fill(ui, r, PANEL);
         let mut u = child(
             ui,
-            rect(r.left(), r.top(), r.width() - 91., r.height()),
+            rect(r.left(), r.top(), r.width() - 229., r.height()),
             "scripts",
         );
         u.spacing_mut().item_spacing = Vec2::ZERO;
@@ -96,6 +96,21 @@ impl Studio {
         }
         if add {
             self.add_named("Query", "Abfrage", "");
+        }
+        let builder = rect(r.right() - 222., r.top() + 6., 130., 30.);
+        ui.painter().rect_filled(builder, 6., SOFT);
+        if tool(
+            ui,
+            builder,
+            "query-builder",
+            Icon::Plan,
+            self.lang.text("Query builder", "SQL-Builder"),
+            self.lang.text(
+                "Build a SELECT query  ·  Ctrl+J",
+                "SELECT zusammenstellen  ·  Strg+J",
+            ),
+        ) {
+            self.open_builder();
         }
         if tool(
             ui,

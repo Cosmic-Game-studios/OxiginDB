@@ -21,10 +21,12 @@ pub use batch::SqlBatch;
 pub mod engine;
 pub mod model;
 pub mod multimodel;
+pub mod optimize;
 pub mod parser;
 mod prepared;
 pub mod query;
 mod snapshot;
+pub mod vector;
 pub mod wal;
 pub use prepared::Prepared;
 

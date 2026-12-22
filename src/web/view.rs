@@ -44,6 +44,7 @@ fn database_switcher(ws: &Workspace, admin: bool, token: &str) -> String {
     <div class="db-options">{list}</div>
     <p>Switching closes your current query tabs and resets session history. Copy any SQL you want to keep first.</p>
     <button class="btn primary" popovertarget="db-new">{} New database</button>
+    <a class="btn" href="/?page=databases">Manage databases</a>
 </div>
 <div popover id="db-new" class="db-modal">
     <div class="pal-title">{} New database<button class="icon-btn" aria-label="Close" popovertarget="db-new">{}</button></div>
@@ -63,30 +64,38 @@ fn database_switcher(ws: &Workspace, admin: bool, token: &str) -> String {
     )
 }
 const MARK: &str = r##"<svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><path fill="#8cfadb" d="M16 0 30 8 23 12 16 8 9 12 2 8Z"/><path fill="#25bda1" d="M2 10 9 14 9 20 16 24 16 32 2 24Z"/><path fill="#51e4bd" d="M30 10 30 24 16 32 16 24 23 20 23 14Z"/></svg>"##;
-const NAMES: [&str; 7] = [
+const NAMES: [&str; 11] = [
     "SQL editor",
+    "Visual editor",
     "Data explorer",
     "Analytics",
     "Documents",
     "Key-value",
+    "Vector search",
+    "Agents &amp; API",
+    "Databases",
     "Query history",
     "Import CSV",
 ];
 const HEAD: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><link rel="stylesheet" href="/style.css"><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%2325bda1' d='M16 0 30 8v16l-14 8-14-8V8zM16 8 9 12v8l7 4 7-4v-8z'/%3E%3C/svg%3E"><title>"#;
-fn h(s: &str) -> String {
+pub(super) fn h(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
 }
-fn icon(id: &str) -> String {
+pub(super) fn icon(id: &str) -> String {
     let path = match id {
         "sql" => "m7 6-6 6 6 6 M17 6l6 6-6 6 M14 3l-4 18",
         "explorer" | "grid" => {
             "M4 4h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1V5q0-1 1-1 M3 9h18 M9 9v11 M3 14.5h18"
         }
         "database" => "M3 6c0-5 18-5 18 0s-18 5-18 0v12c0 5 18 5 18 0V6M3 12c0 5 18 5 18 0",
+        "designer" => "M3 4h7v7H3zM14 13h7v7h-7zM10 7h7v6M7 11v6h7",
+        "vectors" => "M2 5h6v6H2zM16 3h5v5h-5zM10 16h6v5h-6zM8 7l8-1M6 11l5 5M18 8l-4 8",
+        "agents" => "M7 6l-6 6 6 6M17 6l6 6-6 6M14 3l-4 18",
+        "databases" => "M3 6a9 3 0 1 0 18 0 9 3 0 1 0-18 0v12a9 3 0 0 0 18 0V6M3 12a9 3 0 0 0 18 0",
         "analytics" => "M4 20V10h3v10zM11 20V4h3v16zM18 20v-7h3v7z",
         "documents" => {
             "M5 3h10l4 4v14H5z M14 3v5h5 M10 11q-2 0-2 2l-1 1 1 1q0 2 2 2 M14 11q2 0 2 2l1 1-1 1q0 2-2 2"
@@ -125,10 +134,10 @@ fn icon(id: &str) -> String {
         if id == "run" { "currentColor" } else { "none" }
     )
 }
-fn hidden(name: &str, v: &str) -> String {
+pub(super) fn hidden(name: &str, v: &str) -> String {
     format!(r#"<input type="hidden" name="{name}" value="{}">"#, h(v))
 }
-fn form(token: &str, action: &str) -> String {
+pub(super) fn form(token: &str, action: &str) -> String {
     format!(
         r#"<form method="post" action="/">{token}{}"#,
         hidden("action", action)
@@ -174,7 +183,7 @@ pub fn login(error: &str) -> String {
         icon("next")
     )
 }
-fn visible(schema: &Schema) -> impl Iterator<Item = &oxigindb::TableInfo> {
+pub(super) fn visible(schema: &Schema) -> impl Iterator<Item = &oxigindb::TableInfo> {
     schema
         .tables
         .iter()
@@ -323,6 +332,8 @@ pub fn render(ws: &Workspace, db: &Database, admin: bool, csrf: &str) -> String 
         );
     }
     out.push_str(&match ws.page.as_str() {
+        "designer" => designer::render(ws, db, &schema, csrf),
+        "agents" | "vectors" | "databases" => integrations::render(ws, db, admin, &token),
         "analytics" => profile::render(ws, db, &schema, csrf),
         "documents" | "keys" => stores::render(ws, db, admin, csrf),
         "explorer" => explorer(ws, &schema, &token),
@@ -332,7 +343,7 @@ pub fn render(ws: &Workspace, db: &Database, admin: bool, csrf: &str) -> String 
     });
     let _ = write!(
         out,
-        r#"</main><div class="footnote"><i></i> Local engine<span>·</span>{} tables<span>·</span>{:.1} KiB <div class="fill"></div>OxiginDB {}</div></div></body></html>"#,
+        r#"</main><div class="footnote"><i></i> Local engine<span>·</span><span>{} tables</span><span>·</span><span>{:.1} KiB</span><div class="fill"></div>OxiginDB {}</div></div></body></html>"#,
         visible(&schema).count(),
         schema.bytes as f64 / 1024.,
         RELEASE
@@ -346,7 +357,7 @@ fn duration(t: Duration) -> String {
         format!("{:.2} ms", t.as_secs_f64() * 1000.)
     }
 }
-fn syntax(sql: &str) -> String {
+pub(super) fn syntax(sql: &str) -> String {
     let mut s = sql;
     let mut result = String::new();
     while !s.is_empty() {

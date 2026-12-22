@@ -21,6 +21,7 @@ pub struct Table {
     pub rows: BTreeMap<u64, Row>,
     pub indexes: BTreeMap<String, Index>,
     pub primary: Option<usize>,
+    pub(crate) adaptive: crate::optimize::Adaptive,
     keys: BTreeMap<Value, u64>,
     next_id: u64,
 }
@@ -338,9 +339,12 @@ fn done(plan: String, affected: usize) -> QueryResult {
 
 impl State {
     fn table_mut(&mut self, name: &str) -> Result<&mut Table, String> {
-        self.tables
+        let table = self
+            .tables
             .get_mut(name)
-            .ok_or_else(|| format!("Unknown table '{name}'."))
+            .ok_or_else(|| format!("Unknown table '{name}'."))?;
+        table.adaptive.clear();
+        Ok(table)
     }
 
     /// Execute a mutation. On failure discard just this statement's changes,
@@ -387,12 +391,13 @@ impl State {
                 Ok(done(format!("Created table '{table}'"), 0))
             }
             DropTable { table, if_exists } => {
-                let Some(relation) = self.tables.remove(table) else {
+                let Some(mut relation) = self.tables.remove(table) else {
                     if *if_exists {
                         return Ok(done(format!("Table '{table}' does not exist"), 0));
                     }
                     return Err(format!("Unknown table '{table}'."));
                 };
+                relation.adaptive.clear();
                 undo.push(Undo(Change::RestoreTable(
                     table.clone(),
                     Box::new(relation),
@@ -430,6 +435,7 @@ impl State {
             DropIndex { name, if_exists } => {
                 for (table, relation) in &mut self.tables {
                     if let Some(index) = relation.indexes.remove(name) {
+                        relation.adaptive.clear();
                         undo.push(Undo(Change::RestoreIndex(
                             table.clone(),
                             name.clone(),
@@ -513,24 +519,20 @@ impl State {
                     self.tables.insert(table, *relation);
                 }
                 Change::RemoveIndex(table, name) => {
-                    self.tables.get_mut(&table).unwrap().indexes.remove(&name);
+                    self.table_mut(&table).unwrap().indexes.remove(&name);
                 }
                 Change::RestoreIndex(table, name, index) => {
-                    self.tables
-                        .get_mut(&table)
-                        .unwrap()
-                        .indexes
-                        .insert(name, index);
+                    self.table_mut(&table).unwrap().indexes.insert(name, index);
                 }
                 Change::Truncate(table, start) => {
-                    let relation = self.tables.get_mut(&table).unwrap();
+                    let relation = self.table_mut(&table).unwrap();
                     for id in (start..relation.next_id).rev() {
                         relation.write(id, None);
                     }
                     relation.next_id = start;
                 }
                 Change::RestoreRows(table, previous) => {
-                    let relation = self.tables.get_mut(&table).unwrap();
+                    let relation = self.table_mut(&table).unwrap();
                     for (id, row) in previous.into_iter().rev() {
                         relation.write(id, Some(row));
                     }

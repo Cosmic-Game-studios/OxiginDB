@@ -1,4 +1,4 @@
-# OxiginDB console · v0.1.1 · Pre-Preview
+# OxiginDB console · v0.2.0 · Pre-Preview
 
 Open PowerShell in the folder containing `oxigindb.exe`. Use `--version` or `-V` to check the release. The interactive console and local server also display the release at startup.
 
@@ -61,6 +61,10 @@ Use `--file script.sql` to run a UTF-8 script. Without `--sql` or `--file`, the 
 Table output truncates fields over 64 characters. Use `--json` to write the complete result as one JSON line to standard output. Scripts and piped queries run without startup banners. Errors go to standard error. A failed non-interactive invocation exits with code 1.
 
 For automation, `create shop.oxdb --json` returns the new path in `created` and the release in `release`. Use `--version --json` to read `product` and `release` without opening a database.
+
+## Additional commands
+
+Use [OxiginWeb](API.md) to host the keyed REST API, [OxiginMCP](MCP.md) for coding agents and [OxiginBridge](MYSQL.md) to inspect an existing MySQL database. The console token below is specific to its TCP server.
 
 ## Local server for multiple clients
 

@@ -4,6 +4,14 @@ Studio is the native desktop SQL editor for OxiginDB. Open `OxiginStudio.exe` fr
 
 [![Studio showing the Orders query, table explorer and results](Studio.png)](Studio.png)
 
+## Build a query visually
+
+![Studio query builder with two conditions and generated SQL](Studio-builder.png)
+
+Open **Query builder** with **Ctrl+J**. Choose `bestellungen`, select `id`, `betrag_eur` and `datum`, then add a filter for `status` equal to `Bezahlt`. Enter text without SQL quotes. Sort by `betrag_eur` in descending order and set the row limit to 10.
+
+The SQL preview updates as you edit. Combine up to eight filters with **AND** or **OR**. **Open in editor** creates a new, unsaved tab. Press **Ctrl+Enter** when you are ready to run it.
+
 ## Count orders by status
 
 The **Orders** tab displays the latest 50 orders. To count all orders, press **Ctrl+T**, paste this query and press **Ctrl+Enter**.
@@ -39,12 +47,19 @@ For a second example, open **Revenue by city**. The query adds up paid and shipp
 
 > **Pre-Preview** · Use test data and keep independent backups. Future versions may change the file format. Only one process can open a database file at a time. If the status bar says **Temporary**, save a backup before closing Studio.
 
+## Remove or restore a database
+
+Switch to a different database and close any other apps using the file. Select the **trash icon** beside **Open**, choose the closed `.oxdb` file and confirm the full path. Studio checks the file and moves it to a unique folder inside **OxiginDB Trash** beside the original. This local folder is separate from the Windows Recycle Bin.
+
+Choose **Yes** at the restore prompt to undo immediately. Later, move the file back manually under an unused name. Studio refuses managed web database folders, linked paths and incomplete files. On non-Windows systems the drive must support hard links.
+
 ## Windows shortcuts
 
 | Action | Keys |
 |---|---|
 | Run selection or tab | **Ctrl+Enter** or **F5** |
 | New query | **Ctrl+T** |
+| Query builder | **Ctrl+J** |
 | Close current tab | **Ctrl+W** |
 | Find a table and open the first match | **Ctrl+K**, then **Enter** |
 | Filter results | **Ctrl+F** |
