@@ -1,10 +1,10 @@
-# OxiginDB console · v0.2.0 · Pre-Preview
+# OxiginDB console
 
 Open PowerShell in the folder containing `oxigindb.exe`. Use `--version` or `-V` to check the release. The interactive console and local server also display the release at startup.
 
 ## Create your first database
 
-The `create` command creates a new, empty database and exits. If the path already exists, even as an empty file, the command fails and leaves the file untouched.
+The `create` command creates an empty Classic database and exits. For a database with a configurable disk page cache, use [`create-paged`](#paged-storage). Both commands refuse to overwrite an existing file, even an empty one.
 
 ```powershell
 .\oxigindb.exe --version
@@ -38,17 +38,19 @@ Type these commands at the interactive prompt without a semicolon.
 |---|---|
 | `.version` | Show the console release. |
 | `.tables` | List the tables in the current database. |
-| `.create "my shop.oxdb"` | Create a database and switch to it. An existing file is never overwritten. |
-| `.open cinema.oxdb` | Switch to an existing database. A missing file stays missing. |
+| `.create "my shop.oxdb"` | Create a Classic database and switch to it. |
+| `.create-paged "my catalog.oxdb"` | Create a Paged database with a 16 MiB page cache and switch to it. |
+| `.open cinema.oxdb` | Switch to an existing Classic or Paged database. A missing file stays missing. |
+| `.info` or `.status` | Show the active storage type, cache size where applicable, table count and total rows. |
 | `.reset` | Discard pending input. |
 | `.help` | Display command help. |
 | `.exit` | Close the console. |
 
-`.create` and `.open` work in a local console with no pending SQL. If a switch fails, the current database stays open. If an in-memory database contains any tables, use a separate console for the new file to keep your in-memory work.
+Storage and file commands work in a local console with no pending SQL. If a switch fails, the current database stays open. If an in-memory database contains any tables, use a separate console for the new file to keep your in-memory work.
 
 ## Working with files
 
-Set the database path with `--db`. OxiginDB creates the file if needed. The default is `oxigin.oxdb` in the working directory. Only one process can open a database file at a time. Close it in the interactive console, Studio or Web before running the following commands.
+Set the database path with `--db`. OxiginDB recognizes the format of an existing file. A missing file is created in Classic format unless you specify a page cache override, which requires an existing Paged file. The default is `oxigin.oxdb` in the working directory. Close the example database in the interactive console, Studio or Web before running the following commands.
 
 ```powershell
 .\oxigindb.exe --db cinema.oxdb --sql "CREATE TABLE IF NOT EXISTS movies (id INTEGER PRIMARY KEY, title TEXT NOT NULL, year INTEGER)"
@@ -61,6 +63,42 @@ Use `--file script.sql` to run a UTF-8 script. Without `--sql` or `--file`, the 
 Table output truncates fields over 64 characters. Use `--json` to write the complete result as one JSON line to standard output. Scripts and piped queries run without startup banners. Errors go to standard error. A failed non-interactive invocation exits with code 1.
 
 For automation, `create shop.oxdb --json` returns the new path in `created` and the release in `release`. Use `--version --json` to read `product` and `release` without opening a database.
+
+## Paged storage
+
+Classic rebuilds its in-memory tables from a transaction log on open. Paged stores data in disk pages and lets you choose a cache size. The page cache budget covers cached pages only. Queries, results and other process allocations can consume additional memory.
+
+Create a separate file with a 32 MiB cache, then check its storage configuration.
+
+```powershell
+.\oxigindb.exe create-paged catalog.oxdb 32
+.\oxigindb.exe info catalog.oxdb
+.\oxigindb.exe --db catalog.oxdb --sql "SHOW TABLES"
+```
+
+Cache sizes are whole numbers from 1 to 1024 MiB. Creation and migration save the supplied cache size as the default. Omit it for 16 MiB. Use `--cache-mib` to override the saved value for one open handle. The following commands report 8 MiB, then 32 MiB.
+
+```powershell
+.\oxigindb.exe info catalog.oxdb --cache-mib 8
+.\oxigindb.exe status catalog.oxdb --json
+```
+
+`info FILE` and `status FILE` open an existing database and exit. They do not create missing files. JSON output includes `release`, `path`, `storage`, `file_bytes`, `cache_bytes`, `tables` and `rows`. Counts cover the full schema, including internal tables. Classic reports `null` for `cache_bytes`.
+
+For a local query, use `--db catalog.oxdb --cache-mib 8 --sql "SHOW TABLES"`. For a shared console server, start `serve --db catalog.oxdb --cache-mib 64`. Set the cache on the server. Individual `connect` clients cannot change it.
+
+### Copy Classic data to Paged
+
+Back up the Classic database and close its active clients. Choose a new destination with room for a second copy. Migration opens the source normally, including recovery if needed, and copies its current data into a separate Paged database. The source remains available. The files are independent after the copy.
+
+```powershell
+.\oxigindb.exe info cinema.oxdb
+.\oxigindb.exe migrate-paged cinema.oxdb cinema-paged.oxdb 32 --json
+.\oxigindb.exe info cinema-paged.oxdb
+.\oxigindb.exe --db cinema-paged.oxdb --sql "SELECT title, year FROM movies ORDER BY year DESC"
+```
+
+Check the destination before switching applications to the new path. Migration rejects an existing destination, a missing source or a source already in Paged format. With `--json`, creation and migration return `created`, `storage`, `cache_bytes` and `release`. Migration also returns `source`.
 
 ## Additional commands
 

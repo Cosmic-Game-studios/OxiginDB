@@ -1,7 +1,7 @@
 //! Local machine API. Browser sessions and their login tokens never authorize API requests.
 use super::{
-    App, Database, Method, RELEASE, Request, Response, State, StatusCode, matches_secret, one,
-    secret,
+    App, Database, Method, RELEASE, ROW_LIMIT, ROW_PROBE, Request, Response, State, StatusCode,
+    matches_secret, one, secret, web_batch,
 };
 use axum::{Json, body::to_bytes, response::IntoResponse};
 use oxigindb::{SqlBatch, Value};
@@ -278,11 +278,11 @@ fn scalar(value: &Value) -> Data {
     }
 }
 
-fn batch(sql: &str) -> Result<SqlBatch, String> {
+fn batch(sql: &str) -> Result<(SqlBatch, bool), String> {
     if sql.len() > 128 * 1024 {
         return Err("SQL is limited to 128 KiB.".into());
     }
-    SqlBatch::parse(sql)
+    web_batch(sql)
 }
 
 fn run(grant: &Grant, op: &str, bytes: &[u8]) -> Result<Data, String> {
@@ -302,10 +302,10 @@ fn run(grant: &Grant, op: &str, bytes: &[u8]) -> Result<Data, String> {
         "vectors" => json!({"collections":db.vector_collections()?}),
         "query" => {
             let q: Query = parse(bytes)?;
-            if !(1..=1000).contains(&q.limit) {
+            if !(1..=ROW_LIMIT).contains(&q.limit) {
                 return Err("Use a row limit between 1 and 1000.".into());
             }
-            let sql = batch(&q.sql)?;
+            let (sql, tightened) = batch(&q.sql)?;
             if !sql.is_read_only() {
                 return Err("Only read-only SQL is allowed on /query.".into());
             }
@@ -317,11 +317,15 @@ fn run(grant: &Grant, op: &str, bytes: &[u8]) -> Result<Data, String> {
                 .take(q.limit)
                 .map(|row| row.iter().map(scalar).collect::<Vec<_>>())
                 .collect::<Vec<_>>();
-            json!({"columns":result.columns,"rows":rows,"total":total,"truncated":total>q.limit,"plan":result.plan})
+            json!({
+                "columns": result.columns, "rows": rows, "total": total,
+                "total_capped": tightened && total == ROW_PROBE,
+                "truncated": total > q.limit, "plan": result.plan
+            })
         }
         "execute" if grant.write => {
             let q: Execute = parse(bytes)?;
-            let sql = batch(&q.sql)?;
+            let (sql, _) = batch(&q.sql)?;
             if sql.is_read_only() {
                 return Err("Use /query for read-only SQL.".into());
             }

@@ -4,6 +4,7 @@ use crate::{
 };
 use rayon::prelude::*;
 use std::collections::HashSet;
+use std::ops::Bound;
 
 impl Database {
     /// Validate and infer before taking the write lock. No CSV data becomes SQL text.
@@ -17,33 +18,49 @@ impl Database {
                 "Table name '{name}' is reserved for an internal store."
             ));
         }
-        if self
-            .inner
-            .read()
-            .map_err(|_| LOCK_ERR)?
-            .state
-            .tables
-            .contains_key(&name)
-        {
+        let exists = if let Some(disk) = &self.disk {
+            disk.read(|tx| Ok(tx.layout()?.tables.contains_key(&name)))?
+        } else {
+            self.inner
+                .read()
+                .map_err(|_| LOCK_ERR)?
+                .state
+                .tables
+                .contains_key(&name)
+        };
+        if exists {
             return Err(format!("Table '{name}' already exists."));
         }
-        let (columns, rows) = infer_csv(csv)?;
+        let (columns, mut data, height) = infer_csv(csv)?;
         let width = columns.len();
-        let height = rows.len();
-        let mut batch = vec![Statement::CreateTable {
+        let create = Statement::CreateTable {
             table: name.clone(),
-            columns,
+            columns: columns.clone(),
             if_not_exists: false,
-        }];
-        if height > 0 {
-            batch.push(Statement::Insert {
-                table: name.clone(),
-                columns: Vec::new(),
-                rows,
-            });
-        }
+        };
+        let insert = |rows| Statement::Insert {
+            table: name.clone(),
+            columns: Vec::new(),
+            rows,
+        };
         // CREATE also checks for competing creators under the transaction lock.
-        self.execute_parsed(&batch)?;
+        if let Some(disk) = &self.disk {
+            disk.write(|tx| {
+                tx.execute(&[create])?;
+                // Decode bounded chunks after full-input inference, keeping
+                // the entire CSV, including CREATE, in the same transaction.
+                while !data.rest.is_empty() {
+                    tx.execute(&[insert(data.decode(&columns, 256 * 1024)?)])?;
+                }
+                Ok(())
+            })?;
+        } else {
+            let mut batch = vec![create];
+            if height > 0 {
+                batch.push(insert(data.decode(&columns, usize::MAX)?));
+            }
+            self.execute_parsed(&batch)?;
+        }
         Ok(QueryResult {
             columns: vec!["table".into(), "rows".into(), "columns".into()],
             rows: vec![vec![
@@ -56,8 +73,11 @@ impl Database {
         })
     }
 
-    /// Profile every column in schema order under one read lock. No row copies.
+    /// Profile every column in schema order from a single read snapshot.
     pub fn profile(&self, table: &str) -> Result<QueryResult, String> {
+        if let Some(disk) = &self.disk {
+            return disk.read(|tx| paged_profile(tx, table));
+        }
         let inner = self.inner.read().map_err(|_| LOCK_ERR)?;
         let tables = &inner.state.tables;
         let relation = tables
@@ -72,75 +92,270 @@ impl Database {
         } else {
             (0..width).map(compute).collect()
         };
-        Ok(QueryResult {
-            columns: [
-                "column", "type", "count", "nulls", "min", "max", "avg", "distinct",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-            rows,
-            plan: if parallel {
-                "Parallel Column Profile"
-            } else {
-                "Column Profile"
-            }
-            .into(),
-            affected: 0,
-        })
+        let plan = if parallel {
+            "Parallel Column Profile"
+        } else {
+            "Column Profile"
+        };
+        Ok(profile_result(rows, plan))
     }
 }
 
-fn profile_column(table: &Table, i: usize) -> Row {
-    let c = &table.columns[i];
-    let unique = c.primary || table.indexes.values().any(|idx| idx.unique && idx.col == i);
-    let mut distinct = HashSet::new();
-    let mut min: Option<&Value> = None;
-    let mut max: Option<&Value> = None;
-    let mut count = 0i64;
-    let mut sum = 0i128;
-    let mut mean = 0.0;
-    for row in table.rows.values() {
-        let v = &row[i];
-        if *v == Value::Null {
-            continue;
-        }
-        count += 1;
-        if !unique {
-            distinct.insert(v);
-        }
-        min = Some(min.map_or(v, |m| m.min(v)));
-        max = Some(max.map_or(v, |m| m.max(v)));
+fn profile_result(rows: Vec<Row>, plan: &str) -> QueryResult {
+    QueryResult {
+        columns: [
+            "column", "type", "count", "nulls", "min", "max", "avg", "distinct",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+        rows,
+        plan: plan.into(),
+        affected: 0,
+    }
+}
+
+#[derive(Default)]
+struct Totals {
+    count: i64,
+    sum: i128,
+    mean: f64,
+}
+
+impl Totals {
+    fn add(&mut self, v: &Value) {
+        self.count += 1;
         match v {
-            Value::Int(n) => sum += i128::from(*n),
+            Value::Int(n) => self.sum += i128::from(*n),
             Value::Real(x) => {
                 // Avoid overflow for large same-sign totals and opposite-sign deltas.
-                let delta = x.0 - mean;
-                let n = count as f64;
-                mean += if delta.is_finite() {
+                let delta = x.0 - self.mean;
+                let n = self.count as f64;
+                self.mean += if delta.is_finite() {
                     delta / n
                 } else {
-                    x.0 / n - mean / n
+                    x.0 / n - self.mean / n
                 };
             }
             _ => {}
         }
     }
-    let avg = match c.ty {
-        DataType::Int if count > 0 => Value::Real((sum as f64 / count as f64).into()),
-        DataType::Real if count > 0 => Value::Real(mean.into()),
-        _ => Value::Null,
+
+    fn row(
+        &self,
+        c: &Column,
+        height: i64,
+        min: Option<Value>,
+        max: Option<Value>,
+        distinct: i64,
+    ) -> Row {
+        let avg = match c.ty {
+            DataType::Int if self.count > 0 => {
+                Value::Real((self.sum as f64 / self.count as f64).into())
+            }
+            DataType::Real if self.count > 0 => Value::Real(self.mean.into()),
+            _ => Value::Null,
+        };
+        vec![
+            Value::Text(c.name.clone()),
+            Value::Text(c.ty.to_string()),
+            Value::Int(self.count),
+            Value::Int(height - self.count),
+            min.unwrap_or(Value::Null),
+            max.unwrap_or(Value::Null),
+            avg,
+            Value::Int(distinct),
+        ]
+    }
+}
+
+fn unique(table: &Table, i: usize) -> bool {
+    table.primary == Some(i) || table.indexes.values().any(|idx| idx.unique && idx.col == i)
+}
+
+fn profile_column(table: &Table, i: usize) -> Row {
+    let c = &table.columns[i];
+    let unique = unique(table, i);
+    let mut distinct = HashSet::new();
+    let mut min: Option<&Value> = None;
+    let mut max: Option<&Value> = None;
+    let mut totals = Totals::default();
+    for row in table.rows.values() {
+        let v = &row[i];
+        if *v == Value::Null {
+            continue;
+        }
+        totals.add(v);
+        if !unique {
+            distinct.insert(v);
+        }
+        min = Some(min.map_or(v, |m| m.min(v)));
+        max = Some(max.map_or(v, |m| m.max(v)));
+    }
+    let n = if unique {
+        totals.count
+    } else {
+        distinct.len() as i64
     };
-    vec![
-        Value::Text(c.name.clone()),
-        Value::Text(c.ty.to_string()),
-        Value::Int(count),
-        Value::Int(table.rows.len() as i64 - count),
-        min.cloned().unwrap_or(Value::Null),
-        max.cloned().unwrap_or(Value::Null),
-        avg,
-        Value::Int(if unique { count } else { distinct.len() as i64 }),
-    ]
+    totals.row(c, table.rows.len() as i64, min.cloned(), max.cloned(), n)
+}
+
+fn text_bytes(value: &Value) -> usize {
+    if let Value::Text(s) = value {
+        s.len()
+    } else {
+        0
+    }
+}
+
+#[derive(Default)]
+struct PagedColumn {
+    totals: Totals,
+    min: Option<Value>,
+    max: Option<Value>,
+    indexed: bool,
+    seen: HashSet<Value>,
+    spilled: i64,
+}
+
+impl PagedColumn {
+    fn add(&mut self, v: &Value) -> usize {
+        if *v == Value::Null {
+            return 0;
+        }
+        self.totals.add(v);
+        if self.min.as_ref().is_none_or(|m| v < m) {
+            self.min = Some(v.clone());
+        }
+        // Classic uses Ord::max, which keeps the last equal value. Signed
+        // zeros compare equal but retain their sign when printed.
+        if self
+            .max
+            .as_ref()
+            .is_none_or(|m| v > m || (matches!(v, Value::Real(_)) && v == m))
+        {
+            self.max = Some(v.clone());
+        }
+        if self.indexed || self.seen.contains(v) {
+            return 0;
+        }
+        self.seen.insert(v.clone());
+        // Include headroom for hash buckets, capacity growth and allocations.
+        4 * size_of::<Value>() + text_bytes(v)
+    }
+}
+
+// All unindexed columns share one buffer budget and one anonymous temporary
+// database. A spill never writes to the database being profiled.
+const DISTINCT_BUFFER: usize = 1024 * 1024;
+const DISTINCT_KEYS: redb::TableDefinition<&[u8], ()> = redb::TableDefinition::new("distinct");
+
+fn temp_error(error: impl std::fmt::Display) -> String {
+    format!("Temporary storage for exact column profiles: {error}")
+}
+
+fn spill(temp: &mut Option<redb::Database>, columns: &mut [PagedColumn]) -> Result<(), String> {
+    if temp.is_none() {
+        let file = tempfile::tempfile().map_err(temp_error)?;
+        *temp = Some(
+            redb::Database::builder()
+                .set_cache_size(DISTINCT_BUFFER)
+                .create_with_backend(redb::backends::FileBackend::new(file))
+                .map_err(temp_error)?,
+        );
+    }
+    let write = temp.as_ref().unwrap().begin_write().map_err(temp_error)?;
+    {
+        let mut keys = write.open_table(DISTINCT_KEYS).map_err(temp_error)?;
+        let mut key = Vec::new();
+        for (i, col) in columns.iter_mut().enumerate() {
+            // Each column has a fixed declared type. Encode the full value,
+            // not a digest. OrderedFloat considers -0.0 and +0.0 equal.
+            for value in std::mem::take(&mut col.seen) {
+                key.clear();
+                key.extend_from_slice(&i.to_be_bytes());
+                match value {
+                    Value::Null => continue,
+                    Value::Bool(v) => key.push(u8::from(v)),
+                    Value::Text(v) => key.extend_from_slice(v.as_bytes()),
+                    Value::Int(v) => key.extend_from_slice(&v.to_be_bytes()),
+                    Value::Real(v) => {
+                        let n = if v.0 == 0.0 { 0.0 } else { v.0 };
+                        key.extend_from_slice(&n.to_be_bytes());
+                    }
+                }
+                if keys
+                    .insert(key.as_slice(), ())
+                    .map_err(temp_error)?
+                    .is_none()
+                {
+                    col.spilled += 1;
+                }
+            }
+        }
+    }
+    write.commit().map_err(temp_error)
+}
+
+fn indexed_distinct(tx: &crate::paged::Tx<'_>, name: &str, i: usize) -> Result<i64, String> {
+    let span = tx.bounds(name, i, &Bound::Excluded(Value::Null), &Bound::Unbounded)?;
+    let mut previous = Value::Null;
+    let mut distinct = 0;
+    tx.visit(name, Some(&span), false, |_, row| {
+        if previous != row[i] {
+            previous.clone_from(&row[i]);
+            distinct += 1;
+        }
+        Ok(true)
+    })?;
+    Ok(distinct)
+}
+
+fn paged_profile(tx: &crate::paged::Tx<'_>, table: &str) -> Result<QueryResult, String> {
+    let layout = tx.layout()?;
+    let (name, relation) = layout
+        .tables
+        .get_key_value(table)
+        .or_else(|| layout.tables.get_key_value(&table.trim().to_lowercase()))
+        .ok_or_else(|| format!("Unknown table '{table}'."))?;
+    let height = i64::try_from(tx.count(name)?).map_err(|_| "Too many rows to profile.")?;
+    let mut columns = (0..relation.columns.len())
+        .map(|i| PagedColumn {
+            indexed: relation.indexed(i),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let mut temp = None;
+    let mut used = 0usize;
+    // Row-ID order preserves Classic's running mean, even for indexed REALs.
+    tx.visit(name, None, false, |_, row| {
+        for (col, value) in columns.iter_mut().zip(row) {
+            used = used.saturating_add(col.add(value));
+        }
+        if used >= DISTINCT_BUFFER {
+            spill(&mut temp, &mut columns)?;
+            used = 0;
+        }
+        Ok(true)
+    })?;
+    if temp.is_some() && used > 0 {
+        spill(&mut temp, &mut columns)?;
+    }
+    let mut rows = Vec::with_capacity(columns.len());
+    for (i, col) in columns.into_iter().enumerate() {
+        let distinct = if unique(relation, i) {
+            col.totals.count
+        } else if col.indexed {
+            indexed_distinct(tx, name, i)?
+        } else {
+            col.spilled + col.seen.len() as i64
+        };
+        rows.push(
+            col.totals
+                .row(&relation.columns[i], height, col.min, col.max, distinct),
+        );
+    }
+    Ok(profile_result(rows, "Paged Column Profile"))
 }
 
 fn identifier(input: &str, what: &str) -> Result<String, String> {
@@ -203,6 +418,22 @@ struct Records<'a> {
 }
 
 impl<'a> Records<'a> {
+    fn decode(&mut self, columns: &[Column], limit: usize) -> Result<Vec<Row>, String> {
+        let mut cells = Vec::new();
+        let mut rows = Vec::new();
+        let mut bytes = 0usize;
+        while bytes < limit && self.read(&mut cells)? {
+            let mut row = Row::with_capacity(columns.len());
+            for (cell, col) in cells.iter().zip(columns) {
+                let v = cell.decode(col.ty)?;
+                bytes = bytes.saturating_add(size_of::<Value>() + text_bytes(&v));
+                row.push(v);
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
     fn read(&mut self, cells: &mut Vec<Cell<'a>>) -> Result<bool, String> {
         cells.clear();
         if self.rest.is_empty() {
@@ -322,7 +553,7 @@ impl Kind {
     }
 }
 
-fn infer_csv(input: &str) -> Result<(Vec<Column>, Vec<Row>), String> {
+fn infer_csv(input: &str) -> Result<(Vec<Column>, Records<'_>, usize), String> {
     let mut records = Records {
         rest: input.strip_prefix('\u{feff}').unwrap_or(input),
         number: 0,
@@ -341,7 +572,7 @@ fn infer_csv(input: &str) -> Result<(Vec<Column>, Vec<Row>), String> {
         names.push(name);
     }
     let mut kinds = vec![Kind::Empty; names.len()];
-    let mut data = records.clone();
+    let data = records.clone();
     while records.read(&mut cells)? {
         if cells.len() != names.len() {
             return Err(format!(
@@ -367,23 +598,112 @@ fn infer_csv(input: &str) -> Result<(Vec<Column>, Vec<Row>), String> {
         .collect();
     // Infer over the entire input before decoding. A late incompatible value
     // promotes the column to TEXT without reformatting earlier source values.
-    let mut rows = Vec::with_capacity(records.number - 1);
-    while data.read(&mut cells)? {
-        rows.push(
-            cells
-                .iter()
-                .zip(&columns)
-                .map(|(cell, col)| cell.decode(col.ty))
-                .collect::<Result<Row, _>>()?,
-        );
-    }
-    Ok((columns, rows))
+    Ok((columns, data, records.number - 1))
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{DataType, Database, Value::*};
     use std::fmt::Write;
+
+    #[test]
+    fn paged_profile_matches_classic_for_nullable_and_indexed_columns() -> Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("indexes.oxdb");
+        let db = Database::create_paged(&path, 4 * 1024 * 1024)?;
+        let classic = Database::memory();
+        for handle in [&db, &classic] {
+            handle.execute(
+                "CREATE TABLE \"Mixed\"(id INTEGER PRIMARY KEY, code TEXT, n REAL, group_id INT, flag BOOL);
+                 CREATE UNIQUE INDEX uq ON \"Mixed\"(code);
+                 CREATE INDEX scores ON \"Mixed\"(n);
+                 CREATE INDEX groups ON \"Mixed\"(group_id);
+                 INSERT INTO \"Mixed\" VALUES (4,'x',2.75,2,true), (1,NULL,1.25,1,true),
+                    (7,NULL,NULL,1,false), (8,'',2.75,NULL,NULL), (9,'β',NULL,2,false);
+                 DELETE FROM \"Mixed\" WHERE id = 4;
+                 UPDATE \"Mixed\" SET n = 1.25 WHERE id = 7",
+            )?;
+        }
+        let expected = classic.profile("Mixed")?;
+        drop(db);
+        let db = Database::open_existing(path)?;
+        assert!(db.profile("mixed").is_err());
+        let profile = db.profile("Mixed")?;
+        assert_eq!(profile.columns, expected.columns);
+        assert_eq!(profile.rows, expected.rows);
+        assert_eq!(profile.rows[1][7], Int(2));
+        assert_eq!(profile.rows[2][7], Int(2));
+        assert_eq!(profile.rows[3][7], Int(2));
+        assert_eq!(db.commit_stats()?.transactions, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn paged_csv_and_exact_distinct_cross_multiple_buffers() -> Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spill.oxdb");
+        let db = Database::create_paged(&path, 4 * 1024 * 1024)?;
+        let classic = Database::memory();
+        let mut csv = String::from("id,price,label,active,zero,empty\n");
+        // Repeat complete keys across flushes, including equal signed zeros.
+        for n in 0..12_000 {
+            let i = n % 6000;
+            let zero = if n < 6000 { "-0.0" } else { "0.0" };
+            writeln!(csv, "{i},{i}.25,\"item {i}, Ω\",{},{zero},", n % 2 == 0).unwrap();
+        }
+        assert_eq!(db.import_csv("  BIG  ", &csv)?.affected, 12_000);
+        assert_eq!(db.commit_stats()?.transactions, 1);
+        classic.import_csv("big", &csv)?;
+        let expected = classic.profile("big")?;
+        drop(db);
+        let db = Database::open_existing(path)?;
+        let profile = db.profile(" BIG ")?;
+        assert_eq!(profile.rows, expected.rows);
+        for field in [4, 5, 6] {
+            assert_eq!(
+                profile.rows[4][field].to_string(),
+                expected.rows[4][field].to_string()
+            );
+        }
+        assert_eq!(profile.rows[0][7], Int(6000));
+        assert_eq!(profile.rows[1][7], Int(6000));
+        assert_eq!(profile.rows[2][7], Int(6000));
+        assert_eq!(profile.rows[3][7], Int(2));
+        assert_eq!(profile.rows[4][7], Int(1));
+        assert_eq!(
+            profile.rows[5][2..],
+            [Int(0), Int(12_000), Null, Null, Null, Int(0)]
+        );
+        assert_eq!(db.commit_stats()?.transactions, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn paged_csv_checks_names_and_errors_before_publication() -> Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("validation.oxdb");
+        let db = Database::create_paged(&path, 4 * 1024 * 1024)?;
+        assert!(db.profile("unknown").is_err());
+        assert!(db.import_csv("__oxigin_documents_v1", "id\n1").is_err());
+        assert!(db.import_csv("bad", "id,name\n1,A\n2,\"unclosed").is_err());
+        assert!(db.schema()?.tables.is_empty());
+        assert_eq!(db.import_csv("empty", "a,b\n")?.affected, 0);
+        let duplicate = db.import_csv("EMPTY", "").unwrap_err();
+        assert!(duplicate.contains("already exists"));
+        assert_eq!(
+            db.profile("empty")?.rows[0][2..],
+            [Int(0), Int(0), Null, Null, Null, Int(0)]
+        );
+        let csv = "x,quoted,opposite,same\n1,\"a,\r\nb\",1e308,1e308\nlate,\"\",-1e308,1e308";
+        db.import_csv("numbers", csv)?;
+        let result = db.profile("numbers")?;
+        assert_eq!(result.rows[0][1], Text("TEXT".into()));
+        assert_eq!(result.rows[1][4], Text(String::new()));
+        assert_eq!(result.rows[1][5], Text("a,\r\nb".into()));
+        assert_eq!(result.rows[2][6], Real(0.0.into()));
+        assert_eq!(result.rows[3][6], Real(1e308.into()));
+        Ok(())
+    }
 
     #[test]
     fn csv_quoting_unicode_and_nulls_survive_reopen() {

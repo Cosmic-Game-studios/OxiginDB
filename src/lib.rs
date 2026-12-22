@@ -1,7 +1,8 @@
 //! OxiginDB is a local database with SQL tables, JSON documents and string keys.
 //!
 //! Use [`Database::memory`] for temporary data or [`Database::create`] to reserve
-//! a new database file. Each call to [`Database::execute`] runs one transaction.
+//! a new Classic file. Use [`Database::create_paged`] for on-demand disk reads
+//! and persistent index pages. Each [`Database::execute`] call runs one transaction.
 //!
 //! ```
 //! use oxigindb::{Database, Value};
@@ -17,14 +18,19 @@
 
 pub mod analytics;
 mod batch;
+mod cache;
+mod commit;
 pub use batch::SqlBatch;
+pub use wal::CommitStats;
 pub mod engine;
 pub mod model;
 pub mod multimodel;
 pub mod optimize;
+mod paged;
 pub mod parser;
 mod prepared;
 pub mod query;
+mod rows;
 mod snapshot;
 pub mod vector;
 pub mod wal;
@@ -39,9 +45,11 @@ use std::path::Path;
 use std::sync::RwLock;
 use wal::{OpenMode, Wal};
 
-/// One instance per open file. Share with Arc to run SELECTs concurrently.
+/// Share with Arc to reuse one cache. Paged also supports independent local opens.
 pub struct Database {
     inner: RwLock<Inner>,
+    pending: Option<commit::Queue>,
+    disk: Option<paged::Disk>,
 }
 
 struct Inner {
@@ -67,6 +75,8 @@ const LOCK_ERR: &str = "Database locked after an internal error. Reopen the data
 impl Database {
     pub fn memory() -> Self {
         Self {
+            disk: None,
+            pending: None,
             inner: RwLock::new(Inner {
                 state: State::default(),
                 wal: None,
@@ -91,15 +101,20 @@ impl Database {
     }
 
     fn open_with(path: &Path, mode: OpenMode) -> Result<Self, String> {
+        if mode != OpenMode::CreateNew && paged::detect(path)? {
+            return paged::open(path, None);
+        }
         let mut state = State::default();
         let wal = Wal::open_with(path, mode, |batch| {
             for stmt in batch {
                 // A failed replay drops the whole local state, so no undo survives this call.
-                state.replay(&stmt)?;
+                state.replay(stmt)?;
             }
             Ok(())
         })?;
         Ok(Self {
+            disk: None,
+            pending: Some(commit::Queue::default()),
             inner: RwLock::new(Inner {
                 state,
                 wal: Some(wal),
@@ -108,6 +123,9 @@ impl Database {
     }
 
     pub fn schema(&self) -> Result<Schema, String> {
+        if let Some(disk) = &self.disk {
+            return disk.schema();
+        }
         let inner = self.inner.read().map_err(|_| LOCK_ERR)?;
         let tables = inner
             .state
@@ -159,6 +177,9 @@ impl Database {
                     .into(),
             );
         }
+        if let Some(disk) = &self.disk {
+            return disk.run(batch, rollback);
+        }
         if !rollback && batch.iter().all(is_read) {
             let inner = self.inner.read().map_err(|_| LOCK_ERR)?;
             let mut last = QueryResult::default();
@@ -168,15 +189,17 @@ impl Database {
             return Ok(last);
         }
 
+        if !rollback && let Some(queue) = &self.pending {
+            return queue.execute(self, batch);
+        }
         let mut inner = self.inner.write().map_err(|_| LOCK_ERR)?;
         Self::execute_locked(&mut inner, batch, rollback)
     }
 
-    fn execute_locked(
+    fn apply_batch(
         inner: &mut Inner,
         batch: &[Statement],
-        rollback: bool,
-    ) -> Result<QueryResult, String> {
+    ) -> Result<(QueryResult, Vec<engine::Undo>), String> {
         let mut undo = Vec::new();
         let mut last = QueryResult::default();
         for stmt in batch {
@@ -193,6 +216,15 @@ impl Database {
                 }
             }
         }
+        Ok((last, undo))
+    }
+
+    fn execute_locked(
+        inner: &mut Inner,
+        batch: &[Statement],
+        rollback: bool,
+    ) -> Result<QueryResult, String> {
+        let (last, undo) = Self::apply_batch(inner, batch)?;
         if rollback {
             inner.state.rollback(undo);
             return Ok(QueryResult {

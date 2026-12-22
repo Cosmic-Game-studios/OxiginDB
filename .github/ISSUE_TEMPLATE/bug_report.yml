@@ -10,7 +10,7 @@ body:
     id: version
     attributes:
       label: OxiginDB version and operating system
-      placeholder: v0.2.0 · Pre-Preview on Windows 11 x64
+      placeholder: v0.3.0 · Pre-Preview on Windows 11 x64
     validations:
       required: true
   - type: dropdown
@@ -21,6 +21,10 @@ body:
         - Desktop Studio
         - Web
         - CLI or TCP server
+        - Paged storage
+        - PostgreSQL interface
+        - Replication
+        - REST API or MCP
         - Rust library
         - Build or documentation
     validations:

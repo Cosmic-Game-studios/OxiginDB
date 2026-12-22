@@ -210,9 +210,15 @@ mod tests {
     use super::*;
     #[test]
     fn move_restore_and_collision_are_lossless() {
+        for storage in [Storage::Classic, Storage::Paged] {
+            check_move_restore(storage);
+        }
+    }
+
+    fn check_move_restore(storage: Storage) {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("test.oxdb");
-        let db = Database::create(&p).unwrap();
+        let db = storage.create(&p).unwrap();
         db.execute("CREATE TABLE a (i INTEGER); INSERT INTO a VALUES (3)")
             .unwrap();
         assert!(validate(&p, None, false, Lang::En).is_err());

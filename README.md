@@ -1,8 +1,8 @@
 <h1 align="center"><img src="docs/oxigindb.svg" width="100%" alt="OxiginDB — A local database written in Rust"></h1>
 
 <p align="center">
-  <strong>v0.2.0 · Pre-Preview</strong> &nbsp;·&nbsp;
-  <a href="https://github.com/Cosmic-Game-studios/OxiginDB/releases/download/v0.2.0-pre-preview/OxiginDB-0.2.0-pre-preview-Windows-x64.zip"><strong>Download for Windows x64</strong></a> &nbsp;·&nbsp;
+  <strong>v0.3.0 · Pre-Preview</strong> &nbsp;·&nbsp;
+  <a href="https://github.com/Cosmic-Game-studios/OxiginDB/releases/download/v0.3.0-pre-preview/OxiginDB-0.3.0-pre-preview-Windows-x64.zip"><strong>Download for Windows x64</strong></a> &nbsp;·&nbsp;
   <a href="#build-from-source">Build from source</a> &nbsp;·&nbsp;
   <a href="docs/Architecture.md">Architecture</a> &nbsp;·&nbsp;
   <a href="LICENSE">MIT license</a>
@@ -11,7 +11,7 @@
 **OxiginDB** stores SQL tables, JSON documents, expiring keys and vector collections in one local file. Explore an order history in your browser, chart sales in the desktop app or embed the same engine directly in a Rust program.
 
 > [!WARNING]
-> **Pre-Preview · Before alpha.** Expect bugs, including possible incorrect query results or data loss. There is no stable release yet. Use disposable test data only. The file format may change, and the database must fit in memory.
+> **Pre-Preview · Before alpha.** Expect bugs, including possible incorrect query results or data loss. There is no stable release yet. Use disposable test data only. File formats may change. Back up your files before upgrading.
 
 ## Will development continue?
 
@@ -23,7 +23,20 @@ If OxiginDB would help you, **[tell me what you would use it for](https://github
 
 [![Join orders and customers in the visual query editor and inspect the SQL before running it](docs/Designer.png)](docs/Designer.md)
 
-## New in 0.2.0
+## New in 0.3.0
+
+**Keep the database on disk.** Choose **Paged** in Web or Studio, or run `oxigindb create-paged shop.oxdb 16` to create a database with a 16 MiB page cache. Rows, primary keys, secondary indexes and exact integer totals stay in one file. Multiple local processes can share it. Readers see a consistent snapshot while write transactions commit in sequence.
+
+| Task | Where to start |
+| --- | --- |
+| Move a Classic file to disk-backed storage | [Copy it to a new Paged file](PAGED.md#copy-a-classic-database). Keep the original until you verify the copy. |
+| Connect a PostgreSQL client | [OxiginPG](POSTGRES.md) serves the supported OxiginDB SQL subset on loopback with separate viewer and writer credentials. |
+| Maintain a read replica | [OxiginReplica](REPLICATION.md) transfers a baseline and incremental changes to one or more read-only followers. |
+| Check performance on your workload | [Memory and restart measurements](benchmarks/paged/README.md) · [17 Classic workloads](benchmarks/engine/README.md) · [SQLite comparison](benchmarks/sqlite/README.md) |
+
+[![New database storage options in Web](docs/Storage-Web.png)](PAGED.md)
+
+## More ways to use OxiginDB
 
 | Task | Where to start |
 | --- | --- |
@@ -31,7 +44,7 @@ If OxiginDB would help you, **[tell me what you would use it for](https://github
 | Connect a coding agent | Create a read-only key under **Agents & API**, then [configure OxiginMCP](MCP.md). Six read tools are available by default. Three write tools require a write key and explicit opt-in. |
 | Retrieve passages for RAG | [Store vectors with text and source metadata](VECTOR.md). Bring embeddings from your model and inspect ranked matches in **Vector search**. |
 | Connect an application | Call the [local REST API](API.md) with a per-database bearer key. Import the [OpenAPI file](docs/openapi.json) into your client. |
-| Speed up recurring filters | [Automatic indexing](OPTIMIZE.md) is enabled for local databases. Check the active indexes and lookup counters in **Agents & API**. |
+| Speed up recurring filters | [Automatic indexing](OPTIMIZE.md) learns from selective scans in Classic. Paged keeps explicitly created indexes on disk. Check the active indexes and lookup counters in **Agents & API**. |
 | Inspect an existing MySQL database | Start [OxiginBridge](MYSQL.md) in read-only mode. Review a proposed maintenance statement for one table before accepting the risk. |
 | Remove a database | Use **Databases** in Web or the trash icon in Studio. Both move the file to a recoverable location. [Upgrade notes](CHANGELOG.md). |
 
@@ -44,7 +57,7 @@ If OxiginDB would help you, **[tell me what you would use it for](https://github
 
 ## Start here
 
-Extract the [Windows package](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.2.0-pre-preview) into a writable folder. Pick the interface you want to explore. The MCP process connects to the running Web server.
+Extract the [Windows package](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.3.0-pre-preview) into a writable folder. Pick the interface you want to explore. The MCP process connects to the running Web server.
 
 | Interface | Start | Try this first |
 | --- | --- | --- |
@@ -52,7 +65,7 @@ Extract the [Windows package](https://github.com/Cosmic-Game-studios/OxiginDB/re
 | [Studio](docs/Studio.md) | Open `OxiginStudio.exe` | Choose **Revenue by city**, run the query with **Ctrl+Enter** and select **Chart**. |
 | [CLI](CLI.md) | Open PowerShell in the extracted folder | Run the in-memory example below. Add `--json` for script-friendly output. |
 
-The browser opens a local Admin session. Keep the Web console open and keep its tokens private. Studio and Web start with separate sample databases. Close a file in one program before opening it in another.
+The browser opens a local Admin session. Keep the Web console open and keep its tokens private. Studio and Web start with separate sample databases. For Classic files, close the file in one program before opening it in another.
 
 <details>
 <summary><strong>See Studio in dark mode</strong> · SQL editor, schema explorer and charts</summary>
@@ -86,7 +99,7 @@ ORDER BY mean_c DESC;
 To keep the readings, create a file and run the same example against it. The first command refuses to overwrite an existing file.
 
 ```powershell
-.\oxigindb.exe create rooms.oxdb
+.\oxigindb.exe create-paged rooms.oxdb 16
 .\oxigindb.exe --db rooms.oxdb --file examples/quickstart.sql
 .\oxigindb.exe --db rooms.oxdb --sql "EXPLAIN SELECT * FROM readings WHERE room = 'Studio'"
 ```
@@ -95,9 +108,23 @@ Look for **Index Seek** in the plan. Open `rooms.oxdb` with **Open** in Studio t
 
 ## Performance in the Pre-Preview
 
-In 0.2.0, a selective equality query over 100,000 rows took **457.8 µs** with a scan and **11.7 µs** with a warm adaptive index, using the median of five run medians. Building the index and serving the first lookup took **3.36 ms** at the median. Changes to a table invalidate its automatic indexes. [Reproduce the measurement](OPTIMIZE.md).
+The [six-round storage test](benchmarks/paged/README.md) used 196,608 rows containing 192 MiB of text. Each reading came from a fresh Windows process on one machine with the OS file cache enabled.
 
-### Earlier release comparison
+| Median per reader | Classic | Paged · 4 MiB cache | Paged · 16 MiB cache |
+| --- | ---: | ---: | ---: |
+| Peak working set | 240.92 MiB | **9.90 MiB** | 25.46 MiB |
+| Open an existing database | 144.98 ms | 0.89 ms | **0.85 ms** |
+| Read 32 rows by primary key | **53.90 µs** | 199.00 µs | 202.80 µs |
+| Sum an integer column | 2,905.25 µs | 41.20 µs | **39.25 µs** |
+| Database file length | **199.77 MiB** | 274.03 MiB | 274.03 MiB |
+
+Paged reads the unfiltered sum from transactionally maintained totals. A filtered sum on the same unindexed field required a scan and took 179.79 ms with a 4 MiB cache. Classic could reuse in-memory statistics from the previous query. The page cache setting only covers part of process memory.
+
+The [Classic engine comparison](benchmarks/engine/README.md) found lower median times on 16 of 17 workloads against 0.2.0, including 2.31× the prepared primary-key lookup rate and 4.47× the aggregate transaction rate with eight writers. Single-writer time per commit rose 4.0% at the median. These are workload-specific measurements on a development build.
+
+### Earlier releases
+
+In 0.2.0, a selective equality query over 100,000 rows took **457.8 µs** with a scan and **11.7 µs** with a warm adaptive index, using the median of five run medians. Building the index and serving the first lookup took **3.36 ms** at the median. Changes to a table invalidate its automatic indexes. [Reproduce the measurement](OPTIMIZE.md).
 
 We ran the same benchmark with 100,000 rows, alternating between 0.1.0 and 0.1.1 on one Windows machine. Across 15 trials per build, prepared primary-key lookups took about half the time and four-reader throughput rose by 31%.
 
@@ -109,13 +136,13 @@ We ran the same benchmark with 100,000 rows, alternating between 0.1.0 and 0.1.1
 | Reopen and replay | **57.00 ms** | 58.64 ms |
 | Secondary index build | **7.48 ms** | 7.80 ms |
 
-In a separate single-reader in-memory test, OxiginDB ran a prepared indexed count in **0.496 µs** versus **2.222 µs** for SQLite 3.54.1. SQLite led on prepared primary-key lookups at **0.377 µs** versus **0.522 µs** for OxiginDB. These numbers summarize eight batch averages and apply only to the tested workloads.
+In the 0.3.0 single-reader memory test, OxiginDB took **0.305 µs** per prepared indexed count and SQLite 3.54.1 took **1.474 µs**. SQLite completed the prepared primary-key lookup in **0.247 µs**, compared with **0.256 µs** for OxiginDB. These medians of eight batch averages apply only to the tested workloads.
 
 [Version comparison and methodology](BENCHMARK.md) · [Paired trials](benchmarks/pre-preview-0.1.1.csv) · [SQLite comparison](benchmarks/sqlite/README.md)
 
 ## Why Rust?
 
-I chose Rust primarily for **memory safety**. A query may read thousands of rows while another thread waits to change the table. Rust’s [ownership and borrowing rules](https://doc.rust-lang.org/book/ch04-02-references-and-borrowing.html) prevent safe code from using references after the underlying data has been freed. OxiginDB uses a [read-write lock](src/lib.rs) so readers can share the database while a writer needs exclusive access.
+I chose Rust primarily for **memory safety**. A query may read thousands of rows while another thread waits to change the table. Rust’s [ownership and borrowing rules](https://doc.rust-lang.org/book/ch04-02-references-and-borrowing.html) prevent safe code from using references after the underlying data has been freed. Classic uses a [read-write lock](src/lib.rs). Paged uses [redb](https://github.com/cberner/redb) for transactional storage and [OxiginDB’s executor](src/paged/select.rs) for SQL.
 
 These safeguards still leave room for mistakes in query planning, transaction handling and recovery. That is why this build is a Pre-Preview.
 
@@ -133,7 +160,7 @@ cargo run --release --locked --no-default-features -- --memory --file examples/q
 | --- | --- |
 | Run the browser app | `cargo run --release --locked --no-default-features --features web --bin OxiginWeb` |
 | Run the desktop app | `cargo run --release --locked --bin OxiginStudio` |
-| Build all five applications | `cargo build --release --locked` |
+| Build all seven applications | `cargo build --release --locked` |
 | Run the test suite | `cargo test --release --locked` |
 | Browse the Rust API locally | `cargo doc --locked --no-default-features --no-deps --lib --open` |
 
@@ -147,7 +174,7 @@ cargo run --release --locked --no-default-features -- --memory --file examples/q
 | Store JSON or expire a session key | [Documents and key-value API](MULTIMODEL.md) | [Product catalog](examples/catalog.rs) |
 | Measure insert and query latency | [Workload and results](BENCHMARK.md) | [Benchmark harness](examples/benchmark.rs) |
 
-OxiginDB implements its own SQL subset and local protocols. Existing MySQL, PostgreSQL, Redis and MongoDB drivers cannot connect directly. The engine allows concurrent reads and one writer per database. The web and TCP servers are intended for trusted local development.
+OxiginDB implements a SQL subset. [OxiginPG](POSTGRES.md) provides partial PostgreSQL wire compatibility. Applications relying on PostgreSQL catalogs, extensions or full SQL semantics still need PostgreSQL. MySQL, Redis and MongoDB drivers cannot connect directly. All servers are intended for trusted local development.
 
 ## Community and credits
 

@@ -44,9 +44,14 @@ fn windows_resources(release: &str) -> std::io::Result<()> {
         ("oxigindb", "OxiginDB Console and Server"),
         ("OxiginStudio", "OxiginDB Studio"),
         ("OxiginWeb", "OxiginDB Web"),
+        ("OxiginPG", "OxiginDB PostgreSQL Protocol Server"),
+        ("OxiginReplica", "OxiginDB Replication"),
         ("OxiginMCP", "OxiginDB Agent Tools"),
         ("OxiginBridge", "OxiginDB MySQL Bridge"),
     ] {
+        if binary == "OxiginPG" && env::var_os("CARGO_FEATURE_PG").is_none() {
+            continue;
+        }
         if binary == "OxiginMCP" && env::var_os("CARGO_FEATURE_MCP").is_none() {
             continue;
         }

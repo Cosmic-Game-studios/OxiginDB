@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog::{PAGED_CACHE_MIB, storage_label};
 use oxigindb::RELEASE;
 
 fn brand() -> String {
@@ -7,10 +8,11 @@ fn brand() -> String {
     )
 }
 
-fn database_switcher(ws: &Workspace, admin: bool, token: &str) -> String {
+fn database_switcher(ws: &Workspace, db: &Database, admin: bool, token: &str) -> String {
     let name = h(&ws.db_name);
+    let storage = storage_label(db);
     let status = format!(
-        r#"{}<span class="db-current"><b title="{name}">{name}</b><small><i></i> Connected</small></span>"#,
+        r#"{}<span class="db-current"><b title="{name}">{name}</b><small title="Connected · {storage}"><i role="img" aria-label="Connected"></i>{storage}</small></span>"#,
         icon("database")
     );
     if !admin {
@@ -51,7 +53,16 @@ fn database_switcher(ws: &Workspace, admin: bool, token: &str) -> String {
     {}<label for="db-name">Database name</label>
     <div class="db-input"><input required autofocus id="db-name" name="database" placeholder="my_project" maxlength="48" autocomplete="off" spellcheck="false"><span>.oxdb</span></div>
     <small>Use letters, numbers, underscores or hyphens. Start with a letter or number.</small>
-    <p>This creates an empty database and switches your session to it. Copy any SQL you want to keep before leaving <strong>{name}</strong>.</p>
+    <fieldset class="db-storage">
+        <legend>Storage</legend>
+        <label><input type="radio" name="storage" value="paged" checked required>
+            <span>Paged <em>Recommended</em><small>Reads data from disk on demand with a {PAGED_CACHE_MIB} MiB page cache. Queries can use additional memory.</small></span>
+        </label>
+        <label><input type="radio" name="storage" value="classic">
+            <span>Classic v1<small>Loads the database into memory. Choose this format for compatibility with older versions.</small></span>
+        </label>
+    </fieldset>
+    <p>Creating a database closes your tabs in <strong>{name}</strong>. Copy any unsaved SQL first.</p>
     <div class="row"><button type="button" class="btn" popovertarget="db-new">Cancel</button><button type="submit" class="btn primary">Create database</button></div>
     </form>
 </div>"#,
@@ -200,7 +211,7 @@ pub fn render(ws: &Workspace, db: &Database, admin: bool, csrf: &str) -> String 
         r#"{HEAD}{title} · OxiginDB {RELEASE}</title></head><body class="{}"><input id="nav" type="checkbox" hidden><label class="shade" for="nav"></label><aside>{}{}<nav><h4>Workspace</h4>"#,
         if ws.dark { "dark" } else { "light" },
         brand(),
-        database_switcher(ws, admin, &token)
+        database_switcher(ws, db, admin, &token)
     );
     let editing = ws.page == SQL;
     if editing {
@@ -527,8 +538,9 @@ fn editor(ws: &Workspace, admin: bool, token: &str) -> String {
     if sheet.total > q.rows.len() {
         let _ = write!(
             s,
-            r#"<div class="notice">Showing and exporting the first {} of {} rows. Use LIMIT and OFFSET to page through larger results.</div>"#,
+            r#"<div class="notice">Showing and exporting the first {} of {}{} rows. Use LIMIT and OFFSET to page through larger results.</div>"#,
             q.rows.len(),
+            if sheet.total_capped { "at least " } else { "" },
             sheet.total
         );
     }

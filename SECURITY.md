@@ -10,7 +10,9 @@ Include the OxiginDB version or commit, operating system, affected interface, ob
 
 The current development line is `main`. This project has no long-term support branches or production security guarantees. Include the exact build you tested. Use `oxigindb --version` or the version shown in Web or Studio.
 
-- Keep both local servers on the loopback interface. Avoid tunnels, reverse proxies and port forwarding. The [web service](WEB.md) uses local HTTP and the [console server](CLI.md) uses a separate local protocol.
+- Keep all local servers on the loopback interface. Avoid tunnels, reverse proxies and port forwarding. The [web service](WEB.md) uses local HTTP and the [console server](CLI.md) uses a separate local protocol.
+- [OxiginPG](POSTGRES.md) uses cleartext passwords on loopback. Keep the optional writer disabled unless needed. Anyone with file access can bypass application roles.
+- Only accept [replication streams](REPLICATION.md) from a trusted primary over authenticated transport. A checksum detects accidental damage. Protect snapshots, retained logical history, temporary files and transfer files like the database itself.
 - Treat session tokens as credentials. Stop and restart the affected server if a token is exposed.
 - Grant a [read-only key](API.md) for each trusted integration. A write key can drop tables. Revoke exposed keys, remove them from startup settings and rotate them. Review agent changes before execution. Treat retrieved text and metadata as untrusted input.
 - The [MySQL bridge](MYSQL.md) can change external servers only with explicit activation. Use a disposable replica and a restricted account. Keep connection URLs private.

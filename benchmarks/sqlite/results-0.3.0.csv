@@ -1,0 +1,119 @@
+# OxiginDB v0.3.0 · Pre-Preview | SQLite 3.54.1
+storage,query,mode,round,oxigindb_us,sqlite_us
+# memory SQLite locking_mode=normal cache_size=-2000
+# memory point plans: Index Seek → Filter | SEARCH readings USING INTEGER PRIMARY KEY (rowid=?)
+memory,point,prepared,1,0.336032,0.267294
+memory,point,prepared,2,0.206398,0.221966
+memory,point,prepared,3,0.174500,0.221000
+memory,point,prepared,4,0.288532,0.237268
+memory,point,prepared,5,0.280178,0.365968
+memory,point,prepared,6,0.231196,0.337696
+memory,point,prepared,7,0.181370,0.244160
+memory,point,prepared,8,0.346060,0.250578
+# memory point prepared median_us 0.255687 0.247369
+memory,point,literal,1,0.640350,1.687122
+memory,point,literal,2,0.655354,1.240194
+memory,point,literal,3,0.528122,1.059938
+memory,point,literal,4,0.540318,1.046498
+memory,point,literal,5,0.503076,1.666038
+memory,point,literal,6,0.956016,1.457152
+memory,point,literal,7,0.922864,1.580284
+memory,point,literal,8,0.616692,1.310030
+# memory point literal median_us 0.628521 1.383591
+# memory count plans: Index Count | SEARCH readings USING COVERING INDEX by_sensor (sensor=?)
+memory,count,prepared,1,0.413316,1.904410
+memory,count,prepared,2,0.317658,1.494524
+memory,count,prepared,3,0.353544,2.507030
+memory,count,prepared,4,0.316040,2.629406
+memory,count,prepared,5,0.292220,1.447412
+memory,count,prepared,6,0.293584,1.452840
+memory,count,prepared,7,0.291992,1.447846
+memory,count,prepared,8,0.292276,1.442198
+# memory count prepared median_us 0.304812 1.473682
+memory,count,literal,1,1.250204,3.810588
+memory,count,literal,2,1.026268,3.200550
+memory,count,literal,3,1.045798,3.084178
+memory,count,literal,4,1.324954,3.011502
+memory,count,literal,5,1.043682,3.190166
+memory,count,literal,6,1.120964,3.312156
+memory,count,literal,7,1.340956,3.906316
+memory,count,literal,8,1.328562,3.404660
+# memory count literal median_us 1.185584 3.256353
+# file SQLite locking_mode=normal cache_size=-2000
+# file point plans: Index Seek → Filter | SEARCH readings USING INTEGER PRIMARY KEY (rowid=?)
+file,point,prepared,1,0.411670,145.785052
+file,point,prepared,2,0.319372,148.979112
+file,point,prepared,3,0.398780,181.573128
+file,point,prepared,4,0.362994,127.235556
+file,point,prepared,5,0.220446,122.340900
+file,point,prepared,6,0.248570,118.502756
+file,point,prepared,7,0.172322,129.341088
+file,point,prepared,8,0.393030,126.777622
+# file point prepared median_us 0.341183 128.288322
+file,point,literal,1,1.060110,125.136416
+file,point,literal,2,0.643220,126.068238
+file,point,literal,3,0.648346,122.784408
+file,point,literal,4,0.646922,126.834480
+file,point,literal,5,0.637272,150.163258
+file,point,literal,6,0.588324,159.757492
+file,point,literal,7,0.547712,129.581818
+file,point,literal,8,0.568598,139.286872
+# file point literal median_us 0.640246 128.208149
+# file count plans: Index Count | SEARCH readings USING COVERING INDEX by_sensor (sensor=?)
+file,count,prepared,1,0.450396,169.659152
+file,count,prepared,2,0.677896,242.657176
+file,count,prepared,3,0.562656,123.864252
+file,count,prepared,4,0.473360,123.140252
+file,count,prepared,5,0.467876,121.174816
+file,count,prepared,6,0.455744,118.518000
+file,count,prepared,7,0.457702,111.474118
+file,count,prepared,8,0.457830,116.072978
+# file count prepared median_us 0.462853 122.157534
+file,count,literal,1,0.951264,137.041286
+file,count,literal,2,0.947644,114.335422
+file,count,literal,3,0.928090,117.566338
+file,count,literal,4,1.562768,128.903540
+file,count,literal,5,1.564076,133.385814
+file,count,literal,6,0.923916,116.221790
+file,count,literal,7,0.891802,122.044648
+file,count,literal,8,0.946270,117.381966
+# file count literal median_us 0.946957 119.805493
+# exclusive SQLite locking_mode=exclusive cache_size=-32768
+# exclusive point plans: Index Seek → Filter | SEARCH readings USING INTEGER PRIMARY KEY (rowid=?)
+exclusive,point,prepared,1,0.209774,0.221192
+exclusive,point,prepared,2,0.174778,0.241802
+exclusive,point,prepared,3,0.167552,0.226422
+exclusive,point,prepared,4,0.166298,0.232392
+exclusive,point,prepared,5,0.167358,0.227160
+exclusive,point,prepared,6,0.162934,0.225524
+exclusive,point,prepared,7,0.166288,0.230464
+exclusive,point,prepared,8,0.163128,0.226618
+# exclusive point prepared median_us 0.166828 0.226889
+exclusive,point,literal,1,0.515096,1.045158
+exclusive,point,literal,2,0.519030,1.038870
+exclusive,point,literal,3,0.499702,1.035684
+exclusive,point,literal,4,0.497162,1.036598
+exclusive,point,literal,5,0.497472,1.036988
+exclusive,point,literal,6,0.577162,1.114092
+exclusive,point,literal,7,0.499888,1.040970
+exclusive,point,literal,8,0.502658,1.035550
+# exclusive point literal median_us 0.501273 1.037929
+# exclusive count plans: Index Count | SEARCH readings USING COVERING INDEX by_sensor (sensor=?)
+exclusive,count,prepared,1,0.449970,1.449574
+exclusive,count,prepared,2,0.549498,1.451382
+exclusive,count,prepared,3,0.455774,1.444268
+exclusive,count,prepared,4,0.452984,1.443000
+exclusive,count,prepared,5,0.453824,1.927496
+exclusive,count,prepared,6,0.575678,2.164508
+exclusive,count,prepared,7,0.550406,1.867156
+exclusive,count,prepared,8,0.677370,1.406130
+# exclusive count prepared median_us 0.502636 1.450478
+exclusive,count,literal,1,1.104936,2.607782
+exclusive,count,literal,2,0.928670,2.598512
+exclusive,count,literal,3,0.894886,2.502638
+exclusive,count,literal,4,0.919510,2.645420
+exclusive,count,literal,5,0.908466,2.500646
+exclusive,count,literal,6,0.923990,2.600320
+exclusive,count,literal,7,0.908634,2.573818
+exclusive,count,literal,8,0.912784,2.522042
+# exclusive count literal median_us 0.916147 2.586165

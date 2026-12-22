@@ -110,6 +110,27 @@ impl Harness {
         };
         let _ = self.ctx.run(input, |ctx| self.app.show(ctx));
     }
+    fn labels_at(&mut self, width: f32, height: f32) -> Vec<(String, Rect)> {
+        let input = RawInput {
+            screen_rect: Some(rect(0., 0., width, height)),
+            ..Default::default()
+        };
+        self.ctx
+            .run(input, |ctx| self.app.show(ctx))
+            .shapes
+            .into_iter()
+            .filter_map(|s| {
+                if let Shape::Text(t) = s.shape {
+                    Some((
+                        t.galley.text().to_owned(),
+                        Rect::from_min_size(t.pos, t.galley.size()),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
     fn click(&mut self, x: f32, y: f32) {
         let pos = pos2(x, y);
         for pressed in [true, false] {
@@ -259,18 +280,116 @@ fn selection_indicator_fits_both_window_sizes_and_languages() {
 }
 
 #[test]
+fn storage_chooser_defaults_to_paged_and_cancel_keeps_the_editor() {
+    for lang in [Lang::En, Lang::De] {
+        let mut h = Harness::new();
+        h.app.set_language(lang);
+        h.key(Modifiers::COMMAND, Key::T);
+        h.frame(vec![Event::Text("SELECT 123".to_owned())]);
+        let count = h.app.tabs.len();
+        h.click(1180., 30.);
+        assert_eq!(h.app.new_storage, Some(Storage::Paged));
+        h.key(Modifiers::COMMAND, Key::T);
+        assert_eq!(h.app.tabs.len(), count);
+        for (w, height) in [(880., 590.), (1320., 850.)] {
+            h.labels_at(w, height);
+            let labels = h.labels_at(w, height);
+            let find = |name: &str| {
+                let area = labels
+                    .iter()
+                    .find(|(t, _)| t == name)
+                    .unwrap_or_else(|| panic!("Missing {name}"))
+                    .1;
+                assert!(
+                    rect(0., 0., w, height).contains_rect(area),
+                    "{name} outside the window at {area:?}"
+                );
+                area
+            };
+            let paged = find("Paged");
+            let classic = find("Classic v1");
+            let cancel = find(lang.text("Cancel", "Abbrechen"));
+            let choose = find(lang.text("Choose file…", "Datei wählen…"));
+            let badge = find(lang.text("Recommended", "Empfohlen"));
+            assert!(paged.right() < badge.left() && paged.bottom() < classic.top());
+            assert!(classic.bottom() < choose.top() && cancel.right() < choose.left());
+            assert!(labels.iter().any(|(t, _)| t.contains("16 MiB")));
+            if w > 1000. {
+                h.click(classic.center().x, classic.center().y);
+                assert_eq!(h.app.new_storage, Some(Storage::Classic));
+                h.click(cancel.center().x, cancel.center().y);
+            }
+        }
+        assert!(h.app.new_storage.is_none());
+        assert_eq!(h.app.tabs.len(), count);
+        assert_eq!(h.tab().text, "SELECT 123");
+        assert!(h.tab().dirty);
+        assert!(h.app.storage().is_none());
+        h.click(1180., 30.);
+        assert_eq!(h.app.new_storage, Some(Storage::Paged));
+        h.key(Modifiers::NONE, Key::Escape);
+        assert!(h.app.new_storage.is_none());
+    }
+}
+
+#[test]
+fn status_tracks_the_opened_format_even_during_notifications() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut h = Harness::new();
+    let paged = temp.path().join("paged.oxdb");
+    let classic = temp.path().join("classic.oxdb");
+    for (path, mode, create) in [
+        (&paged, Storage::Paged, true),
+        (&classic, Storage::Classic, true),
+        (&paged, Storage::Paged, false),
+        (&classic, Storage::Classic, false),
+    ] {
+        h.app
+            .switch_to(path.clone(), create.then_some(mode))
+            .unwrap();
+        assert_eq!(h.app.storage(), Some(mode));
+        assert_eq!(
+            h.app.db.cache_bytes(),
+            (mode == Storage::Paged).then_some(16 * 1024 * 1024)
+        );
+        for lang in [Lang::En, Lang::De] {
+            h.app.set_language(lang);
+            h.app.notify(lang.text(
+                "Wait for the query to finish.",
+                "Bitte das Ende der Abfrage abwarten.",
+            ));
+            let labels = h.labels_at(880., 590.);
+            let status = format!("{}  ·  {}", lang.text("Local", "Lokal"), mode.name());
+            let mode_rect = labels.iter().find(|(t, _)| t == &status).unwrap().1;
+            assert!(mode_rect.top() > 560. && mode_rect.right() <= 161.);
+            for (text, area) in labels {
+                assert!(
+                    text == status || !mode_rect.intersects(area),
+                    "{status} overlaps {text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn create_is_exclusive_and_starts_with_an_unexecuted_template() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("Atelier.oxdb");
     let occupied = temp.path().join("Existing.oxdb");
     std::fs::write(&occupied, b"sentinel").unwrap();
     let mut h = Harness::new();
-    assert!(h.app.switch_to(occupied.clone(), true).is_err());
+    for mode in [Storage::Classic, Storage::Paged] {
+        assert!(h.app.switch_to(occupied.clone(), Some(mode)).is_err());
+    }
     assert_eq!(std::fs::read(occupied).unwrap(), b"sentinel");
     assert_eq!(h.tab().order.len(), 50);
-    assert!(h.app.switch_to(path.clone(), false).is_err());
+    assert!(h.app.switch_to(path.clone(), None).is_err());
     assert!(!path.exists());
-    h.app.switch_to(path.clone(), true).unwrap();
+    h.app
+        .switch_to(path.clone(), Some(Storage::default()))
+        .unwrap();
+    assert_eq!(h.app.storage(), Some(Storage::Paged));
     assert_eq!(h.app.path.as_ref(), Some(&path));
     assert!(!h.app.sample);
     assert!(h.app.schema.tables.is_empty());
@@ -284,10 +403,20 @@ fn create_is_exclusive_and_starts_with_an_unexecuted_template() {
     assert!(db.schema().unwrap().tables.is_empty());
     drop(db);
     let mut h = Harness::new();
-    h.app.switch_to(path.clone(), false).unwrap();
+    h.app.switch_to(path.clone(), None).unwrap();
+    assert_eq!(h.app.storage(), Some(Storage::Paged));
+    let sql = h.tab().text.clone();
+    let batch = SqlBatch::parse(&sql);
+    let preview = Finished::execute(&h.app.db, sql, batch, Duration::ZERO, true);
+    assert!(preview.result.is_ok(), "{:?}", preview.result);
+    assert!(h.app.db.schema().unwrap().tables.is_empty());
     h.key(Modifiers::COMMAND, Key::Enter);
     h.wait();
     assert_eq!(h.app.schema.tables.len(), 1);
+    let backup = temp.path().join("backup.oxdb");
+    h.app.db.snapshot(&backup).unwrap();
+    let copy = Database::open_existing(backup).unwrap();
+    assert_eq!(copy.schema().unwrap().tables[0].rows, 1);
     drop(h);
     assert_eq!(
         Database::open_existing(path)

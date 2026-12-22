@@ -33,6 +33,23 @@ impl Database {
 }
 
 impl Prepared {
+    /// Unbound syntax tree. Parameter positions refer to placeholders in this tree.
+    pub fn statement(&self) -> &Statement {
+        &self.statement
+    }
+
+    /// Literal ordinals, zero-based and in lexical order.
+    pub fn parameter_positions(&self) -> &[usize] {
+        &self.positions
+    }
+
+    /// Limit a SELECT before execution, keeping any smaller explicit limit.
+    pub fn cap_select_rows(&mut self, maximum: usize) {
+        if let Statement::Select(query) = &mut self.statement {
+            query.limit = Some(query.limit.unwrap_or(maximum).min(maximum));
+        }
+    }
+
     /// Number of positional parameters, in left-to-right SQL order.
     pub fn parameter_count(&self) -> usize {
         self.positions.len()
@@ -57,7 +74,9 @@ impl Prepared {
             }
         }
 
-        if let Statement::Select(query) | Statement::Explain(query) = &self.statement {
+        if !db.is_paged()
+            && let Statement::Select(query) | Statement::Explain(query) = &self.statement
+        {
             let inner = db.inner.read().map_err(|_| crate::LOCK_ERR)?;
             return crate::query::select_bound(
                 &inner.state,
@@ -88,6 +107,7 @@ impl Prepared {
 // Visit exactly the values produced by Parser::value, in lexical order.
 fn visit_literals(stmt: &mut Statement, mut visit: impl FnMut(&mut Value)) {
     let filter = match stmt {
+        Statement::Select(q) | Statement::Explain(q) => &mut q.filter,
         Statement::Insert { rows, .. } => {
             rows.iter_mut().flatten().for_each(visit);
             return;

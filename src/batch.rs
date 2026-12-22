@@ -18,6 +18,15 @@ impl SqlBatch {
         &self.0
     }
 
+    /// Apply a result row ceiling before execution, keeping smaller explicit limits.
+    pub fn cap_select_rows(&mut self, maximum: usize) {
+        for statement in &mut self.0 {
+            if let Statement::Select(query) = statement {
+                query.limit = Some(query.limit.unwrap_or(maximum).min(maximum));
+            }
+        }
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.0.iter().all(is_read)
     }
@@ -31,6 +40,9 @@ impl SqlBatch {
         let [Statement::Select(select)] = self.0.as_slice() else {
             return Err("Select a single SELECT query to see its plan.".into());
         };
+        if db.is_paged() {
+            return db.execute_parsed(&[Statement::Explain(select.clone())]);
+        }
         let inner = db.inner.read().map_err(|_| LOCK_ERR)?;
         query::select(&inner.state, select, true)
     }
@@ -44,6 +56,9 @@ impl SqlBatch {
             )
         }) {
             return Err("Remove transaction control from the preview.".into());
+        }
+        if let Some(disk) = &db.disk {
+            return disk.run(&self.0, true);
         }
         let mut inner = db.inner.write().map_err(|_| LOCK_ERR)?;
         Database::execute_locked(&mut inner, &self.0, true)

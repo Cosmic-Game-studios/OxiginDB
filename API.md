@@ -41,9 +41,9 @@ Append these paths to the base URL. Omit query strings and GET bodies. POST requ
 | Method and path | Minimum access | Result |
 |---|---|---|
 | `GET /status` | Read | `database`, `scope` and `release` |
-| `GET /schema` | Read | Tables, row counts, columns, declared indexes and log size in bytes |
-| `GET /optimization` | Read | Active [automatic indexes](OPTIMIZE.md), their row counts at construction and query hits |
-| `POST /query` | Read | Last read result as `columns`, `rows`, `total`, `truncated` and `plan` |
+| `GET /schema` | Read | Tables, row counts, columns, declared indexes and database file size in bytes |
+| `GET /optimization` | Read | Active [automatic indexes](OPTIMIZE.md), their row counts at construction and query hits. Paged databases use disk indexes and return an empty list. |
+| `POST /query` | Read | Last read result as `columns`, `rows`, `total`, `total_capped`, `truncated` and `plan` |
 | `POST /execute` | Write | Final statement's `affected` count and `plan` |
 | `GET /vectors` | Read | Collection names, dimensions and record counts |
 | `POST /vectors/search` | Read | Ranked hits with `id`, `score`, `text` and `metadata` |
@@ -63,7 +63,13 @@ This request uses the English Web demo. The [MCP guide](MCP.md) uses a separate 
 
 Every statement in a `/query` request must be read-only. Each row is an array of JSON values in column order. The API returns integers, floating-point numbers, strings, booleans and nulls. Use a decoder that preserves 64-bit integers for large IDs.
 
-The **SQL** `LIMIT` bounds the result that OxiginDB produces. The optional **JSON** `limit` caps the number of rows sent after execution. It defaults to 100 and accepts 1 through 1,000. The `total` count includes SQL pagination and precedes the JSON cap. If `truncated` is true, the cap omitted rows. Use a stable, unique sort order and advance `OFFSET` by the number of rows received. Each request reads its own database state, so concurrent changes can shift page boundaries.
+Web limits each `SELECT` in a batch to 1,001 result rows, including in mixed batches on `/execute`. It preserves smaller SQL limits and offsets. The optional JSON `limit` caps rows sent after execution. It defaults to 100 and accepts 1 through 1,000.
+
+- `total` counts rows in the last result after SQL pagination and before the JSON cap.
+- `total_capped` is true when the server reduced the last query's SQL limit and reached 1,001 rows. In this case `total` is a lower bound. Use a separate `SELECT COUNT(*)` with the same filter for an exact count.
+- `truncated` is true when the response omits rows. For example, an unbounded query matching 1,500 rows with a JSON limit of 100 returns 100 rows, `total: 1001`, `total_capped: true` and `truncated: true`.
+
+Use a stable, unique sort order and advance `OFFSET` by the number of rows received. Each request reads its own database state, so concurrent changes can shift page boundaries.
 
 ### Commit a change
 

@@ -1,5 +1,20 @@
 # Release history
 
+## [v0.3.0 · Pre-Preview](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.3.0-pre-preview)
+
+### Disk-backed tables and indexes
+
+- New databases in Web and Studio default to [Paged](PAGED.md) with a 16 MiB page cache. Use `create-paged` in the console. Existing databases stay in their original format. `migrate-paged` copies Classic into a separate file.
+- Paged keeps rows, primary and secondary indexes, column counts and integer sums on disk. Readers see a consistent snapshot. Independent local processes can submit writes, which execute in sequence per file.
+- Paged SQL applies a 16 MiB working budget to retained results and groups. Web and REST cap SELECT output during execution. Check [total_capped](API.md) before treating totals as exact.
+- [OxiginPG](POSTGRES.md) adds local PostgreSQL wire access for a subset of queries. [OxiginReplica](REPLICATION.md) supports manual snapshots and incremental transfers to read-only followers.
+- Classic gains bounded column and vector caches, ordered range plans, denser row storage and grouped durable commits. The low-level Rust type of `Table::rows` changed. Use `Database` for the supported embedding interface.
+- [Storage measurements](benchmarks/paged/README.md) cover memory, file size, startup and SQL time. [Classic measurements](benchmarks/engine/README.md) include both faster reads and the single-writer regression.
+
+Back up files and managed database folders before upgrading. Keep older builds away from Paged files. This is a pre-alpha development build for disposable data. Neither full PostgreSQL compatibility nor production availability is guaranteed.
+
+[Windows x64 download](https://github.com/Cosmic-Game-studios/OxiginDB/releases/download/v0.3.0-pre-preview/OxiginDB-0.3.0-pre-preview-Windows-x64.zip)
+
 ## [v0.2.0 · Pre-Preview](https://github.com/Cosmic-Game-studios/OxiginDB/releases/tag/v0.2.0-pre-preview)
 
 ### Visual SQL, automatic indexing and agent tools

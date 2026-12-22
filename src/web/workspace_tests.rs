@@ -52,6 +52,54 @@ impl<'a> Session<'a> {
 }
 
 #[test]
+fn paged_file_shows_its_own_cache_without_running_demo_analytics_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shop.oxdb");
+    let db = Database::create_paged(&path, 4 * 1024 * 1024).unwrap();
+    db.execute(
+        "CREATE TABLE orders (id INT, status TEXT, amount INT, order_date TEXT, customer_id INT);
+                CREATE TABLE customers (id INT, city TEXT, name TEXT)",
+    )
+    .unwrap();
+    drop(db);
+    let db = Database::open_existing(&path).unwrap();
+    let mut viewer = Session::new(&db, false);
+    let home = viewer.html("");
+    assert!(home.contains("Connected · Paged · 4 MiB cache"));
+    assert_eq!(viewer.state.tabs.len(), 1);
+    assert_eq!(viewer.state.tabs[0].sql, "SHOW TABLES;");
+    let agents = viewer.html("agents");
+    assert!(agents.contains("Disk indexes"));
+    assert!(!agents.contains("Automatic indexing"));
+}
+
+#[test]
+fn capped_editor_results_distinguish_lower_bounds_from_exact_counts() {
+    let db = Database::memory();
+    let rows = (0..1005)
+        .map(|id| format!("({id})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    db.execute(&format!(
+        "CREATE TABLE t(id INT); INSERT INTO t VALUES {rows}"
+    ))
+    .unwrap();
+    let mut viewer = Session::new(&db, false);
+    viewer.html("");
+    viewer.post("run", &[("sql", "SELECT id FROM t")]).unwrap();
+    assert_eq!(viewer.state.tabs[0].data.rows.len(), 1000);
+    assert!(
+        viewer
+            .html("")
+            .contains("the first 1000 of at least 1001 rows")
+    );
+    viewer
+        .post("run", &[("sql", "SELECT id FROM t LIMIT 1000")])
+        .unwrap();
+    assert!(!viewer.html("").contains("the first 1000"));
+}
+
+#[test]
 fn admin_preview_rolls_back_and_only_apply_commits() {
     let db = Database::memory();
     let mut admin = Session::new(&db, true);

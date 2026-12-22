@@ -364,20 +364,30 @@ impl Studio {
         fill(ui, rect(0., h - 29., w, 29.), TOP);
         line(ui, 0., h - 29., w, 0.);
         let y = h - 15.;
-        let disk = self.path.is_some();
+        let storage = self.storage();
+        let disk = storage.is_some();
         icon(ui, 20., y, Icon::Dot, if disk { ACC } else { GOLD });
         label(
             ui,
             33.,
             y,
-            if disk {
-                self.lang.text("Connected locally", "Lokal verbunden")
-            } else {
-                self.lang.text("Temporary", "Temporär")
+            match storage {
+                Some(mode) => format!("{}  ·  {}", self.lang.text("Local", "Lokal"), mode.name()),
+                None => self.lang.text("Temporary", "Temporär").to_owned(),
             },
             bold(12.5),
             if disk { ACC } else { GOLD },
         );
+        if let Some(mode) = storage {
+            ui.interact(
+                rect(10., y - 12., 144., 24.),
+                ui.id().with("storage-tip"),
+                Sense::hover(),
+            )
+            .on_hover_ui(|ui| {
+                ui.label(mode.description(self.lang, self.db.cache_bytes()));
+            });
+        }
         // Reserve the measured release label first, even during notifications.
         let release = ui.painter().text(
             pos2(w - 16., y),

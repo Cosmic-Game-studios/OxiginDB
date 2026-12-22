@@ -24,6 +24,9 @@ use serde::Serialize;
 use serde_json::Value as Json;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
+#[path = "vector_pack.rs"]
+mod packed;
+pub(crate) use packed::Packed;
 
 const TABLE: &str = "__oxigin_vectors_v1";
 const MAX_DIMS: usize = 4096;
@@ -227,6 +230,17 @@ fn encode(embedding: &[f32]) -> String {
     data
 }
 
+#[inline]
+fn decode(digits: &[u8; 8], invalid: &mut u8) -> f32 {
+    let mut bits = 0_u32;
+    for &byte in digits {
+        let digit = NIBBLE[usize::from(byte)];
+        *invalid |= digit;
+        bits = (bits << 4) | u32::from(digit);
+    }
+    f32::from_bits(bits)
+}
+
 fn cosine(data: &str, query: &[f32], query_norm: f64) -> Result<f64, String> {
     let mut dot = 0.0_f64;
     let mut correction = 0.0;
@@ -235,13 +249,7 @@ fn cosine(data: &str, query: &[f32], query_norm: f64) -> Result<f64, String> {
     let (coordinates, tail) = data.as_bytes().as_chunks::<8>();
     debug_assert!(tail.is_empty() && coordinates.len() == query.len());
     for (digits, &q) in coordinates.iter().zip(query) {
-        let mut bits = 0_u32;
-        for &byte in digits {
-            let digit = NIBBLE[usize::from(byte)];
-            invalid |= digit;
-            bits = (bits << 4) | u32::from(digit);
-        }
-        let x = f64::from(f32::from_bits(bits));
+        let x = f64::from(decode(digits, &mut invalid));
         norm += x * x;
         // Compensate for cancellation between terms of opposite signs.
         let term = x * f64::from(q);
@@ -277,56 +285,57 @@ fn validate_depth(value: &Json, levels: usize) -> Result<(), String> {
 // Ascending order is best first. The max-heap exposes the worst retained hit.
 // IDs are unique in a collection, so equal scores break ties on ID alone.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Candidate<'a> {
+struct Ranked<S> {
     score: Reverse<OrderedFloat<f64>>,
-    id: &'a str,
-    text: &'a str,
-    metadata: &'a str,
+    id: S,
+    text: S,
+    metadata: S,
 }
 
-impl Database {
-    /// Insert or fully replace a chunk. The first chunk sets the dimensions.
-    /// The embedding, text and associated metadata commit together.
-    pub fn vector_upsert(
-        &self,
-        collection: &str,
-        id: &str,
-        embedding: &[f32],
-        text: &str,
-        metadata: &Json,
-    ) -> Result<(), String> {
-        let prefix = prefix(collection)?;
-        let key = key(&prefix, id)?;
-        squared_norm(embedding)?;
-        validate_depth(metadata, 120)?;
-        let metadata =
-            serde_json::to_string(metadata).map_err(|e| format!("Invalid vector metadata: {e}"))?;
-        let row = vec![
-            key,
-            Value::Text(collection.into()),
-            Value::Text(id.into()),
-            Value::Int(embedding.len() as i64),
-            Value::Text(encode(embedding)),
-            Value::Text(text.into()),
-            Value::Text(metadata),
-        ];
+type Candidate<'a> = Ranked<&'a str>;
 
-        // Keep creation, dimension checks and the upsert under one write lock.
-        let mut inner = self.inner.write().map_err(|_| LOCK_ERR)?;
-        let mut batch = Vec::with_capacity(2);
-        let mut update = false;
-        if let Some(t) = table(&inner.state)? {
-            if let Some(first) = range(t, &prefix).next() {
-                check_dimensions(chunk(first)?.dimensions, embedding.len())?;
-            }
-            if let Some(existing) = find(t, &row[0]) {
-                check_dimensions(chunk(existing)?.dimensions, embedding.len())?;
-                update = true;
-            }
-        } else {
-            batch.push(create());
-        }
-        if update {
+// Keep the same ranking for borrowed Classic rows and transient paged rows.
+// In paged mode copy payloads only when a chunk enters the bounded heap.
+fn rank<'a, S: Ord + AsRef<str> + From<&'a str>>(
+    best: &mut BinaryHeap<Ranked<S>>,
+    row: &'a Row,
+    embedding: &[f32],
+    query_norm: f64,
+    k: usize,
+) -> Result<(), String> {
+    let item = chunk(row)?;
+    check_dimensions(item.dimensions, embedding.len())?;
+    let score = Reverse(OrderedFloat(cosine(item.data, embedding, query_norm)?));
+    let candidate = || Ranked {
+        score,
+        id: item.id.into(),
+        text: item.text.into(),
+        metadata: item.metadata.into(),
+    };
+    if best.len() < k {
+        best.push(candidate());
+    } else if let Some(mut worst) = best.peek_mut()
+        && (score, item.id) < (worst.score, worst.id.as_ref())
+    {
+        *worst = candidate();
+    }
+    Ok(())
+}
+
+fn upsert_batch(
+    rows: Vec<Row>,
+    dimensions: usize,
+    exists: bool,
+    mut existing_dims: impl FnMut(&Value) -> Result<Option<usize>, String>,
+) -> Result<Vec<Statement>, String> {
+    let mut batch = Vec::new();
+    if !exists {
+        batch.push(create());
+    }
+    let mut new_rows = Vec::new();
+    for row in rows {
+        if exists && let Some(n) = existing_dims(&row[0])? {
+            check_dimensions(n, dimensions)?;
             let mut cells = row.into_iter();
             let filter = matches_key(cells.next().unwrap());
             let assignments = FIELDS[1..]
@@ -340,12 +349,117 @@ impl Database {
                 filter,
             });
         } else {
-            batch.push(Statement::Insert {
-                table: TABLE.into(),
-                columns: vec![],
-                rows: vec![row],
+            new_rows.push(row);
+        }
+    }
+    if !new_rows.is_empty() {
+        batch.push(Statement::Insert {
+            table: TABLE.into(),
+            columns: vec![],
+            rows: new_rows,
+        });
+    }
+    Ok(batch)
+}
+
+fn dimensions(row: &Row) -> Result<usize, String> {
+    Ok(chunk(row)?.dimensions)
+}
+
+/// One input to an atomic vector batch. Values borrow caller buffers until
+/// the call returns. All chunks in a batch belong to one collection.
+#[derive(Clone, Copy, Debug)]
+pub struct VectorInput<'a> {
+    pub id: &'a str,
+    pub embedding: &'a [f32],
+    pub text: &'a str,
+    pub metadata: &'a Json,
+}
+
+impl Database {
+    /// Insert or fully replace a chunk. The first chunk sets the dimensions.
+    /// The embedding, text and associated metadata commit together.
+    pub fn vector_upsert(
+        &self,
+        collection: &str,
+        id: &str,
+        embedding: &[f32],
+        text: &str,
+        metadata: &Json,
+    ) -> Result<(), String> {
+        self.vector_upsert_batch(
+            collection,
+            &[VectorInput {
+                id,
+                embedding,
+                text,
+                metadata,
+            }],
+        )
+    }
+
+    /// Insert or replace up to 1,024 chunks in a single transaction.
+    /// Duplicate IDs within a batch are rejected.
+    pub fn vector_upsert_batch(
+        &self,
+        collection: &str,
+        items: &[VectorInput<'_>],
+    ) -> Result<(), String> {
+        if !(1..=1024).contains(&items.len()) {
+            return Err("Supply between 1 and 1024 chunks per batch.".into());
+        }
+        let prefix = prefix(collection)?;
+        let dims = items[0].embedding.len();
+        let mut seen = std::collections::HashSet::new();
+        let mut rows = Vec::with_capacity(items.len());
+        // Do the expensive encoding and validation outside the write lock.
+        for item in items {
+            if items.len() > 1 && !seen.insert(item.id) {
+                return Err("Duplicate chunk ID in vector batch.".into());
+            }
+            let key = key(&prefix, item.id)?;
+            check_dimensions(dims, item.embedding.len())?;
+            squared_norm(item.embedding)?;
+            validate_depth(item.metadata, 120)?;
+            let metadata = serde_json::to_string(item.metadata)
+                .map_err(|e| format!("Invalid vector metadata: {e}"))?;
+            rows.push(vec![
+                key,
+                Value::Text(collection.into()),
+                Value::Text(item.id.into()),
+                Value::Int(dims as i64),
+                Value::Text(encode(item.embedding)),
+                Value::Text(item.text.into()),
+                Value::Text(metadata),
+            ]);
+        }
+        if let Some(disk) = &self.disk {
+            return disk.write(|tx| {
+                let exists = table(&tx.layout()?)?.is_some();
+                if exists {
+                    tx.prefix(TABLE, &prefix, |first| {
+                        check_dimensions(dimensions(first)?, dims)?;
+                        Ok(false)
+                    })?;
+                }
+                let batch = upsert_batch(rows, dims, exists, |key| {
+                    tx.get(TABLE, key)?.as_ref().map(dimensions).transpose()
+                })?;
+                tx.execute(&batch)?;
+                Ok(())
             });
         }
+        let mut inner = self.inner.write().map_err(|_| LOCK_ERR)?;
+        let relation = table(&inner.state)?;
+        if let Some(first) = relation.and_then(|t| range(t, &prefix).next()) {
+            check_dimensions(dimensions(first)?, dims)?;
+        }
+        let batch = upsert_batch(rows, dims, relation.is_some(), |key| {
+            relation
+                .and_then(|t| find(t, key))
+                .map(dimensions)
+                .transpose()
+        })?;
         Self::execute_locked(&mut inner, &batch, false)?;
         Ok(())
     }
@@ -363,62 +477,118 @@ impl Database {
         }
         let prefix = prefix(collection)?;
         let query_norm = squared_norm(embedding)?;
+        if let Some(disk) = &self.disk {
+            return disk.read(|tx| {
+                let mut best = BinaryHeap::<Ranked<String>>::with_capacity(k);
+                if table(&tx.layout()?)?.is_some() {
+                    tx.prefix(TABLE, &prefix, |row| {
+                        rank(&mut best, row, embedding, query_norm, k)?;
+                        Ok(true)
+                    })?;
+                }
+                finish(best.into_sorted_vec())
+            });
+        }
         let inner = self.inner.read().map_err(|_| LOCK_ERR)?;
         let Some(t) = table(&inner.state)? else {
             return Ok(vec![]);
         };
-        let mut best = BinaryHeap::with_capacity(k);
-        for row in range(t, &prefix) {
-            let item = chunk(row)?;
-            check_dimensions(item.dimensions, embedding.len())?;
-            let score = cosine(item.data, embedding, query_norm)?;
-            let candidate = Candidate {
-                score: Reverse(OrderedFloat(score)),
-                id: item.id,
-                text: item.text,
-                metadata: item.metadata,
-            };
-            if best.len() < k {
-                best.push(candidate);
-            } else if let Some(mut worst) = best.peek_mut()
-                && candidate < *worst
-            {
-                *worst = candidate;
-            }
+        if t.rows.len() >= 64
+            && let Some(cache) = t.vectors.obtain(prefix.clone(), || {
+                Packed::build(t, &prefix, embedding.len())
+            })?
+        {
+            return finish(cache.search(t, embedding, query_norm, k)?);
         }
-        best.into_sorted_vec()
-            .into_iter()
-            .map(|hit| {
-                let metadata = serde_json::from_str(hit.metadata)
-                    .map_err(|e| format!("Invalid stored vector metadata: {e}"))?;
-                Ok(VectorHit {
-                    id: hit.id.into(),
-                    score: hit.score.0.into_inner(),
-                    text: hit.text.into(),
-                    metadata,
-                })
-            })
-            .collect()
+        finish(stream(t, &prefix, embedding, query_norm, k)?)
     }
+}
 
+fn stream<'a>(
+    t: &'a Table,
+    prefix: &'a str,
+    embedding: &[f32],
+    query_norm: f64,
+    k: usize,
+) -> Result<Vec<Candidate<'a>>, String> {
+    let mut best = BinaryHeap::with_capacity(k);
+    for row in range(t, prefix) {
+        rank(&mut best, row, embedding, query_norm, k)?;
+    }
+    Ok(best.into_sorted_vec())
+}
+
+fn finish<S: AsRef<str> + Into<String>>(hits: Vec<Ranked<S>>) -> Result<Vec<VectorHit>, String> {
+    hits.into_iter()
+        .map(|hit| {
+            let metadata = serde_json::from_str(hit.metadata.as_ref())
+                .map_err(|e| format!("Invalid stored vector metadata: {e}"))?;
+            Ok(VectorHit {
+                id: hit.id.into(),
+                score: hit.score.0.into_inner(),
+                text: hit.text.into(),
+                metadata,
+            })
+        })
+        .collect()
+}
+
+impl Database {
     /// Delete one chunk. Removing the last chunk releases the collection name
     /// and allows its next insert to choose a different dimensionality.
     pub fn vector_delete(&self, collection: &str, id: &str) -> Result<bool, String> {
         let key = key(&prefix(collection)?, id)?;
+        let delete = |key| Statement::Delete {
+            table: TABLE.into(),
+            filter: matches_key(key),
+        };
+        if let Some(disk) = &self.disk {
+            return disk.write(|tx| {
+                if table(&tx.layout()?)?.is_none() {
+                    return Ok(false);
+                }
+                let Some(row) = tx.get(TABLE, &key)? else {
+                    return Ok(false);
+                };
+                chunk(&row)?;
+                Ok(tx.execute(&[delete(key)])?.affected == 1)
+            });
+        }
         let mut inner = self.inner.write().map_err(|_| LOCK_ERR)?;
         let Some(existing) = table(&inner.state)?.and_then(|t| find(t, &key)) else {
             return Ok(false);
         };
         chunk(existing)?;
-        let delete = Statement::Delete {
-            table: TABLE.into(),
-            filter: matches_key(key),
-        };
-        Ok(Self::execute_locked(&mut inner, &[delete], false)?.affected == 1)
+        Ok(Self::execute_locked(&mut inner, &[delete(key)], false)?.affected == 1)
     }
 
     /// Return nonempty collections in ascending name order.
     pub fn vector_collections(&self) -> Result<Vec<CollectionInfo>, String> {
+        if let Some(disk) = &self.disk {
+            return disk.read(|tx| {
+                let mut counts = BTreeMap::<String, (usize, usize)>::new();
+                if table(&tx.layout()?)?.is_some() {
+                    tx.prefix(TABLE, "", |row| {
+                        let item = chunk(row)?;
+                        if let Some((dims, count)) = counts.get_mut(item.collection) {
+                            check_dimensions(*dims, item.dimensions)?;
+                            *count += 1;
+                        } else {
+                            counts.insert(item.collection.into(), (item.dimensions, 1));
+                        }
+                        Ok(true)
+                    })?;
+                }
+                Ok(counts
+                    .into_iter()
+                    .map(|(name, (dimensions, count))| CollectionInfo {
+                        name,
+                        dimensions,
+                        count,
+                    })
+                    .collect())
+            });
+        }
         let inner = self.inner.read().map_err(|_| LOCK_ERR)?;
         let Some(t) = table(&inner.state)? else {
             return Ok(vec![]);
@@ -444,6 +614,240 @@ impl Database {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn paged_batches_reopen_with_exact_classic_ranking() -> Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rank.oxdb");
+        let paged = Database::create_paged(&path, 4 * 1024 * 1024)?;
+        assert!(paged.vector_collections()?.is_empty());
+        assert!(paged.vector_search("α", &[1.], 1)?.is_empty());
+        assert!(!paged.vector_delete("α", "x")?);
+        assert!(paged.schema()?.tables.is_empty());
+        let classic = Database::memory();
+        let collection = "α:b";
+        let data = (0..221)
+            .rev()
+            .map(|n| {
+                let id = format!("chunk-{n:03}");
+                let embedding = [(n % 23) as f32 - 11., (n % 13) as f32 - 6., 1.];
+                (id, embedding, json!({"page":n,"source":"manual"}))
+            })
+            .collect::<Vec<_>>();
+        let inputs = data
+            .iter()
+            .map(|(id, embedding, metadata)| VectorInput {
+                id,
+                embedding,
+                text: id,
+                metadata,
+            })
+            .collect::<Vec<_>>();
+        for db in [&paged, &classic] {
+            db.vector_upsert_batch(collection, &inputs)?;
+            db.vector_upsert("α", "b:chunk-000", &[1.], "isolated", &Json::Null)?;
+            let update = VectorInput {
+                id: "chunk-000",
+                embedding: &[1., -3., 2.],
+                text: "Updated chapter",
+                metadata: &json!({"page":7}),
+            };
+            db.vector_upsert_batch(
+                collection,
+                &[
+                    update,
+                    VectorInput {
+                        id: "new",
+                        ..update
+                    },
+                ],
+            )?;
+            assert!(
+                db.vector_upsert_batch(collection, &[update, update])
+                    .is_err()
+            );
+            assert!(
+                db.vector_upsert(collection, "wrong", &[1.], "", &Json::Null)
+                    .is_err()
+            );
+            assert!(db.vector_search(collection, &[1.], 1).is_err());
+            assert!(db.vector_delete(collection, "chunk-005")?);
+        }
+        drop(paged);
+        let db = Database::open_existing(&path)?;
+        assert_eq!(db.vector_collections()?, classic.vector_collections()?);
+        assert_eq!(db.vector_collections()?[1].count, 221);
+        for query in [[1., -3., 2.], [1., 0., 0.], [f32::MAX, 1., -f32::MAX]] {
+            for k in [1, 3, 100] {
+                assert_eq!(
+                    db.vector_search(collection, &query, k)?,
+                    classic.vector_search(collection, &query, k)?
+                );
+            }
+        }
+        assert_eq!(db.vector_search("α", &[1.], 1)?[0].text, "isolated");
+        assert!(db.vector_delete("α", "b:chunk-000")?);
+        assert!(!db.vector_delete("α", "b:chunk-000")?);
+        db.vector_upsert("α", "new", &[1., 2.], "new dimensions", &Json::Null)?;
+        assert_eq!(db.vector_collections()?[0].dimensions, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn paged_vectors_validate_schema_and_rollback_conflicting_batches() -> Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unique.oxdb");
+        let db = Database::create_paged(&path, 4 * 1024 * 1024)?;
+        db.execute("CREATE TABLE __oxigin_vectors_v1(vector_key TEXT PRIMARY KEY)")?;
+        assert!(db.vector_collections().is_err());
+        assert!(db.vector_delete("c", "a").is_err());
+        assert!(db.vector_search("c", &[1.], 1).is_err());
+        assert!(
+            db.vector_upsert("c", "a", &[1.], "old", &Json::Null)
+                .is_err()
+        );
+        db.execute("DROP TABLE __oxigin_vectors_v1")?;
+        db.vector_upsert("c", "a", &[1.], "old", &Json::Null)?;
+        db.execute("CREATE UNIQUE INDEX unique_text ON __oxigin_vectors_v1(chunk)")?;
+        let item = VectorInput {
+            id: "a",
+            embedding: &[-1.],
+            text: "changed",
+            metadata: &Json::Null,
+        };
+        // The first update succeeds, then the insert violates the unique index.
+        assert!(
+            db.vector_upsert_batch("c", &[item, VectorInput { id: "b", ..item }])
+                .is_err()
+        );
+        drop(db);
+        let db = Database::open_existing(&path)?;
+        let hits = db.vector_search("c", &[1.], 10)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text, "old");
+        assert_eq!(hits[0].score, 1.);
+        db.vector_upsert("other", "x", &[1.], "valid", &Json::Null)?;
+        db.execute("UPDATE __oxigin_vectors_v1 SET embedding_hex='7f800000' WHERE id='a'")?;
+        assert!(db.vector_search("c", &[1.], 1).is_err());
+        assert_eq!(db.vector_search("other", &[1.], 1)?[0].text, "valid");
+        Ok(())
+    }
+
+    #[test]
+    fn packed_and_parallel_scores_are_bit_exact_across_writes() -> Result<(), String> {
+        let db = Database::memory();
+        let dims = 389;
+        // More than the parallel threshold and a partial last tile.
+        for i in (0..699).rev() {
+            let mut v = (0..dims)
+                .map(|d| ((i % 330 + 1) * (d + 7) % 73) as f32 - 36.)
+                .collect::<Vec<_>>();
+            if i == 0 {
+                v[0] = f32::MAX;
+                v[1] = 1.;
+                v[2] = f32::MAX;
+            }
+            db.vector_upsert("a", &format!("{i:04}"), &v, "old", &Json::Null)?;
+        }
+        db.vector_upsert("b", "x", &[1.], "isolated", &Json::Null)?;
+        for shift in 0..4 {
+            let mut v = (0..dims)
+                .map(|d| ((d + shift) % 23) as f32 - 11.)
+                .collect::<Vec<_>>();
+            if shift == 0 {
+                v[0] = f32::MAX;
+                v[1] = 1.;
+                v[2] = -f32::MAX;
+            }
+            let expected = {
+                let inner = db.inner.read().unwrap();
+                let t = table(&inner.state)?.unwrap();
+                finish(stream(t, &prefix("a")?, &v, squared_norm(&v)?, 100)?)?
+            };
+            let actual = db.vector_search("a", &v, 100)?;
+            assert_eq!(actual, expected);
+            for (hit, reference) in actual.iter().zip(&expected) {
+                assert_eq!(hit.score.to_bits(), reference.score.to_bits())
+            }
+            assert_eq!(db.vector_search("a", &v, 3)?, expected[..3]);
+        }
+        assert!(db.vector_search("a", &[1.], 1).is_err());
+        db.execute("BEGIN; UPDATE __oxigin_vectors_v1 SET embedding_hex='bad'; ROLLBACK")?;
+        let v = vec![1.; dims];
+        db.vector_upsert("a", "new", &v, "fresh", &json!({"page": 8}))?;
+        assert_eq!(db.vector_search("a", &v, 1)?[0].text, "fresh");
+        db.vector_delete("a", "new")?;
+        assert_ne!(db.vector_search("a", &v, 1)?[0].text, "fresh");
+        db.execute("UPDATE __oxigin_vectors_v1 SET embedding_hex='bad' WHERE id='0001'")?;
+        assert!(db.vector_search("a", &v, 1).is_err());
+        assert_eq!(db.vector_search("b", &[1.], 1)?[0].text, "isolated");
+        Ok(())
+    }
+
+    #[test]
+    fn vector_batch_is_one_atomic_durable_change() -> Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("batch.oxdb");
+        let db = Database::create(&path)?;
+        let a = VectorInput {
+            id: "a",
+            embedding: &[1., 0.],
+            text: "A",
+            metadata: &Json::Null,
+        };
+        let b = VectorInput {
+            id: "b",
+            embedding: &[0., 1.],
+            text: "B",
+            metadata: &Json::Null,
+        };
+        let before = db.schema()?.bytes;
+        for rows in [
+            vec![],
+            vec![a, a],
+            vec![
+                a,
+                VectorInput {
+                    embedding: &[1.],
+                    ..b
+                },
+            ],
+            vec![
+                a,
+                VectorInput {
+                    embedding: &[0., 0.],
+                    ..b
+                },
+            ],
+            vec![a; 1025],
+        ] {
+            assert!(db.vector_upsert_batch("x", &rows).is_err());
+            assert_eq!(db.schema()?.bytes, before);
+            assert!(db.vector_collections()?.is_empty());
+        }
+        db.vector_upsert_batch("x", &[a, b])?;
+        db.vector_upsert_batch(
+            "x",
+            &[
+                VectorInput {
+                    text: "updated",
+                    ..a
+                },
+                VectorInput { id: "c", ..b },
+            ],
+        )?;
+        drop(db);
+        let mut frames = 0;
+        drop(crate::wal::Wal::open(&path, |_| {
+            frames += 1;
+            Ok(())
+        })?);
+        assert_eq!(frames, 2);
+        let db = Database::open_existing(&path)?;
+        assert_eq!(db.vector_collections()?[0].count, 3);
+        assert_eq!(db.vector_search("x", &[1., 0.], 1)?[0].text, "updated");
+        Ok(())
+    }
 
     #[test]
     fn exact_scores_ties_and_top_k_are_deterministic() -> Result<(), String> {
@@ -648,7 +1052,22 @@ mod tests {
 
     #[test]
     fn concurrent_first_upserts_agree_on_dimensions() {
-        let db = Database::memory();
+        check_concurrent_dimensions(Database::memory());
+    }
+
+    #[test]
+    fn paged_first_upserts_agree_on_dimensions() -> Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("concurrent.oxdb");
+        check_concurrent_dimensions(Database::create_paged(&path, 4 * 1024 * 1024)?);
+        assert_eq!(
+            Database::open_existing(path)?.vector_collections()?[0].count,
+            4
+        );
+        Ok(())
+    }
+
+    fn check_concurrent_dimensions(db: Database) {
         let barrier = std::sync::Barrier::new(8);
         let successes = std::thread::scope(|s| {
             let writers = (0..8)

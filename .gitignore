@@ -11,6 +11,7 @@
 /Daten/
 *.oxdb
 *.oxdb.*
+*.oxrep
 *.databases/
 *.db
 *.db-*

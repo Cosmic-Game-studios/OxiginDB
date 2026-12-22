@@ -1,6 +1,6 @@
 [package]
 name = "oxigindb"
-version = "0.2.0-pre-preview"
+version = "0.3.0-pre-preview"
 authors = ["Cosmic-Game-studios"]
 description = "Local Rust database with SQL, vector search, JSON, expiring keys, visual query editors, a REST API and MCP tools"
 repository = "https://github.com/Cosmic-Game-studios/OxiginDB"
@@ -14,6 +14,7 @@ rust-version = "1.94"
 default-run = "oxigindb"
 
 [dependencies]
+redb = "5.0.1"
 sqlx = { version = "0.9.0", default-features = false, features = ["mysql","runtime-tokio","tls-native-tls"], optional = true }
 ureq = { version = "2.12.1", default-features = false, optional = true }
 serde = {version = "1", features = ["derive"]}
@@ -37,12 +38,22 @@ winresource = "0.1.34"
 ico = "0.6"
 
 [features]
-default = ["studio","web","mcp","mysql"]
+default = ["studio","web","mcp","mysql","pg"]
+pg = ["dep:tokio"]
 mysql = ["dep:sqlx","dep:tokio"]
 mcp = ["dep:ureq"]
 web = ["dep:axum","dep:tokio","dep:webbrowser"]
 studio = ["dep:eframe","dep:rfd"]
 screenshot = ["studio","dep:image"]
+
+[[bin]]
+name = "OxiginReplica"
+path = "src/replica/main.rs"
+
+[[bin]]
+name = "OxiginPG"
+path = "src/pg/main.rs"
+required-features = ["pg"]
 
 [[bin]]
 name = "OxiginWeb"

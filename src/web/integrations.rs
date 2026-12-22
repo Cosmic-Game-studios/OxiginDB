@@ -142,7 +142,7 @@ pub(super) fn action(
 pub(super) fn render(ws: &Workspace, db: &Database, admin: bool, token: &str) -> String {
     let content = match ws.page.as_str() {
         "vectors" => vectors(ws, db, admin, token),
-        "databases" => Ok(databases(ws, admin, token)),
+        "databases" => Ok(databases(ws, db, admin, token)),
         _ => agents(ws, db, admin, token),
     }
     .unwrap_or_else(|e| format!(r#"<p class="error">{}</p>"#, h(&e)));
@@ -214,6 +214,25 @@ Authorization: Bearer &lt;your key&gt;</pre><p>See API.md and docs/openapi.json 
             h(&state.origin)
         );
     }
+    let indexing = indexing_panel(db)?;
+    Ok(format!(
+        r#"<div class="ix-grid"><div class="ix-stack"><section class="panel">{keys}</section>
+        {indexing}</div>
+        <div class="ix-stack">{info}<section class="panel"><div class="ix-title">{}<h2>MySQL Bridge</h2></div>
+        <p>Set <code>OXIGIN_MYSQL_URL</code> in a private terminal and run <code>OxiginBridge</code> for a read-only inventory. Use <code>--help</code> for single-table maintenance.</p>
+        <p>Maintenance can lock or rebuild tables. Test on a copy first and review MYSQL.md.</p></section></div></div>"#,
+        icon("database")
+    ))
+}
+
+fn indexing_panel(db: &Database) -> Result<String, String> {
+    if db.is_paged() {
+        return Ok(format!(
+            r#"<section class="panel"><div class="ix-title">{}<h2>Disk indexes</h2><span class="ix-pill">Paged</span></div>
+            <p>OxiginDB indexes primary keys automatically. Use <code>CREATE INDEX</code> to store a secondary index for a frequently filtered column.</p></section>"#,
+            icon("analytics")
+        ));
+    }
     let indexes = db.optimization_stats()?;
     let mut rows = String::new();
     for index in &indexes {
@@ -230,25 +249,20 @@ Authorization: Bearer &lt;your key&gt;</pre><p>See API.md and docs/openapi.json 
         rows.push_str("<p>No adaptive indexes yet. Repeat a selective equality filter on a table with at least 1,024 rows to train the optimizer.</p>")
     }
     Ok(format!(
-        r#"<div class="ix-grid"><div class="ix-stack"><section class="panel">{keys}</section>
-        <section class="panel"><div class="ix-title">{}<h2>Automatic indexing</h2><span class="ix-pill">On</span></div>
-        <p>Frequently used filters can get a temporary index. Writes clear it automatically.</p>{rows}</section></div>
-        <div class="ix-stack">{info}<section class="panel"><div class="ix-title">{}<h2>MySQL Bridge</h2></div>
-        <p>Set <code>OXIGIN_MYSQL_URL</code> in a private terminal and run <code>OxiginBridge</code> for a read-only inventory. Use <code>--help</code> for single-table maintenance.</p>
-        <p>Maintenance can lock or rebuild tables. Test on a copy first and review MYSQL.md.</p></section></div></div>"#,
-        icon("analytics"),
-        icon("database")
+        r#"<section class="panel"><div class="ix-title">{}<h2>Automatic indexing</h2><span class="ix-pill">On</span></div>
+        <p>Frequently used filters can get a temporary index. Writes clear it automatically.</p>{rows}</section>"#,
+        icon("analytics")
     ))
 }
 
-fn databases(ws: &Workspace, admin: bool, token: &str) -> String {
+fn databases(ws: &Workspace, db: &Database, admin: bool, token: &str) -> String {
     let mut live = String::new();
     let mut trash = String::new();
     for (i, name) in ws.db_names.iter().enumerate() {
         let active = *name == ws.db_name;
         let _ = write!(
             live,
-            r#"<div class="ix-item"><div><b>{} {}</b><small>{}</small></div>"#,
+            r#"<div class="ix-item"><div><b>{} {}</b><small>{}</small>"#,
             icon("database"),
             h(name),
             if i == 0 {
@@ -258,8 +272,15 @@ fn databases(ws: &Workspace, admin: bool, token: &str) -> String {
             }
         );
         if active {
-            live.push_str(r#"<span class="ix-pill">Connected</span>"#)
-        } else if admin {
+            let _ = write!(
+                live,
+                r#"<small>{}</small></div><span class="ix-pill">Connected</span>"#,
+                crate::catalog::storage_label(db)
+            );
+        } else {
+            live.push_str("</div>");
+        }
+        if !active && admin {
             let _ = write!(
                 live,
                 r#"{}{}<button class="btn">Open</button></form>"#,

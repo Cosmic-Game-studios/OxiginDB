@@ -13,9 +13,12 @@ use std::{
 
 const HELP: &str = r#"
 
-  oxigindb create FILE [--json]       Create an empty database without overwriting
-  oxigindb [--db FILE | --memory] [--sql SQL | --file FILE] [--json]
-  oxigindb serve [--db FILE] [--port PORT]
+  oxigindb create FILE [--json]       Create an empty Classic database
+  oxigindb create-paged FILE [CACHE_MIB] [--json]
+  oxigindb migrate-paged SOURCE DEST [CACHE_MIB] [--json]
+  oxigindb info FILE [--cache-mib N] [--json]   Alias: status
+  oxigindb [--db FILE [--cache-mib N] | --memory] [--sql SQL | --file FILE] [--json]
+  oxigindb serve [--db FILE [--cache-mib N]] [--port PORT]
   oxigindb connect [--port PORT] [--sql SQL | --file FILE] [--json]
   oxigindb --version                  Show the release (short form -V)
   oxigindb --help                     Show this help (short form -h)
@@ -26,8 +29,14 @@ End interactive statements with a semicolon.
   .version   Show release      .help     Show help
   .exit      Quit
 Local console only
-  .create FILE   Create and switch to a new database
-  .open FILE     Switch to an existing database
+  .create FILE         Create and switch to a new Classic database
+  .create-paged FILE   Create and switch to a new Paged database
+  .open FILE           Switch to an existing database
+  .info                Show storage, cache and table counts
+
+Creation and migration require a new destination. migrate-paged copies
+an existing Classic database to a separate Paged file. Cache sizes are
+whole MiB from 1 to 1024 (default 16). Use --cache-mib for Paged only.
 
 The default database is oxigin.oxdb in the working directory.
 The server listens on 127.0.0.1. The default port is 7432.
@@ -38,13 +47,38 @@ Set OXIGIN_TOKEN to the server session token before using connect.
   oxigindb --memory --file examples/quickstart.sql --json"#;
 
 const CREATE_USAGE: &str = "Specify one new database file. Usage: oxigindb create FILE [--json]";
+const MIB: usize = 1024 * 1024;
+const DEFAULT_CACHE: usize = 16 * MIB;
+
+fn cache_size(s: &str) -> Result<usize, String> {
+    s.parse::<usize>()
+        .ok()
+        .filter(|n| (1..=1024).contains(n))
+        .map(|n| n * MIB)
+        .ok_or_else(|| "Choose a whole cache size from 1 to 1024 MiB.".into())
+}
 
 #[derive(Debug, PartialEq)]
 enum Mode {
     Local,
     Create,
+    CreatePaged,
+    MigratePaged,
+    Info,
     Serve,
     Connect,
+}
+
+fn command(name: &str) -> Option<Mode> {
+    match name {
+        "create" => Some(Mode::Create),
+        "create-paged" => Some(Mode::CreatePaged),
+        "migrate-paged" => Some(Mode::MigratePaged),
+        "info" | "status" => Some(Mode::Info),
+        "serve" => Some(Mode::Serve),
+        "connect" => Some(Mode::Connect),
+        _ => None,
+    }
 }
 
 #[derive(Debug)]
@@ -57,6 +91,8 @@ enum Input {
 struct Options {
     mode: Mode,
     path: Option<String>,
+    source: Option<String>,
+    cache: Option<usize>,
     port: u16,
     input: Option<Input>,
     json: bool,
@@ -64,23 +100,25 @@ struct Options {
 
 fn options(args: Vec<String>) -> Result<Options, String> {
     let mut args = args.into_iter().peekable();
-    let mode = match args.peek().map(String::as_str) {
-        Some("create") => {
-            args.next();
-            Mode::Create
-        }
-        Some("serve") => {
-            args.next();
-            Mode::Serve
-        }
-        Some("connect") => {
-            args.next();
-            Mode::Connect
-        }
-        _ => Mode::Local,
+    let mode = if let Some(mode) = args.peek().and_then(|s| command(s)) {
+        args.next();
+        mode
+    } else {
+        Mode::Local
     };
     let mut input = None;
     let mut db = None;
+    let mut source = None;
+    let mut cache = None;
+    let usage = match mode {
+        Mode::Create => Some(CREATE_USAGE),
+        Mode::CreatePaged => Some("Usage: oxigindb create-paged FILE [CACHE_MIB] [--json]"),
+        Mode::MigratePaged => {
+            Some("Usage: oxigindb migrate-paged SOURCE DEST [CACHE_MIB] [--json]")
+        }
+        Mode::Info => Some("Usage: oxigindb info FILE [--cache-mib N] [--json]"),
+        _ => None,
+    };
     let mut port = None;
     let mut json = false;
     while let Some(flag) = args.next() {
@@ -91,6 +129,7 @@ fn options(args: Vec<String>) -> Result<Options, String> {
                         v.as_str(),
                         "--db"
                             | "--memory"
+                            | "--cache-mib"
                             | "--port"
                             | "--sql"
                             | "--file"
@@ -105,15 +144,14 @@ fn options(args: Vec<String>) -> Result<Options, String> {
         };
         match flag.as_str() {
             "--json" if mode != Mode::Serve => json = true,
-            path if mode == Mode::Create => {
-                if db.is_some() || path.trim().is_empty() || path.starts_with('-') {
-                    return Err(CREATE_USAGE.into());
-                }
-                db = Some(Some(path.to_owned()));
+            "--cache-mib" if cache.is_none() && !matches!(mode, Mode::Connect | Mode::Create) => {
+                cache = Some(cache_size(&next()?)?);
             }
-            "--db" if db.is_none() && mode != Mode::Connect => db = Some(Some(next()?)),
+            "--db" if db.is_none() && matches!(mode, Mode::Local | Mode::Serve) => {
+                db = Some(Some(next()?))
+            }
             "--memory" if db.is_none() && mode == Mode::Local => db = Some(None),
-            "--port" if mode != Mode::Local && port.is_none() => {
+            "--port" if matches!(mode, Mode::Connect | Mode::Serve) && port.is_none() => {
                 port = Some(
                     next()?
                         .parse::<u16>()
@@ -122,21 +160,45 @@ fn options(args: Vec<String>) -> Result<Options, String> {
                         .ok_or("Choose a port between 1 and 65535.")?,
                 );
             }
-            "--sql" if input.is_none() && mode != Mode::Serve => input = Some(Input::Sql(next()?)),
-            "--file" if input.is_none() && mode != Mode::Serve => {
+            "--sql" if input.is_none() && matches!(mode, Mode::Local | Mode::Connect) => {
+                input = Some(Input::Sql(next()?))
+            }
+            "--file" if input.is_none() && matches!(mode, Mode::Local | Mode::Connect) => {
                 input = Some(Input::File(next()?))
             }
-            _ => {
-                return Err(format!("Unknown or misplaced option {flag}. See --help."));
+            path => {
+                let Some(usage) = usage else {
+                    return Err(format!("Unknown or misplaced option {flag}. See --help."));
+                };
+                if path.trim().is_empty() || path.starts_with('-') {
+                    return Err(usage.into());
+                }
+                if mode == Mode::MigratePaged && source.is_none() {
+                    source = Some(path.to_owned());
+                } else if db.is_none() {
+                    db = Some(Some(path.to_owned()));
+                } else if matches!(mode, Mode::CreatePaged | Mode::MigratePaged) && cache.is_none()
+                {
+                    cache = Some(cache_size(path)?);
+                } else {
+                    return Err(usage.into());
+                }
             }
         }
     }
-    if mode == Mode::Create && db.is_none() {
-        return Err(CREATE_USAGE.into());
+    if let Some(usage) = usage
+        && db.is_none()
+    {
+        return Err(usage.into());
+    }
+    if cache.is_some() && db == Some(None) {
+        return Err("--cache-mib requires a Paged database file.".into());
     }
     Ok(Options {
         mode,
         path: db.unwrap_or_else(|| Some("oxigin.oxdb".to_owned())),
+        source,
+        cache,
         port: port.unwrap_or(7432),
         input,
         json,
@@ -327,11 +389,59 @@ fn complete(sql: &str) -> bool {
 }
 
 enum Target {
-    Local { db: Database, memory: bool },
+    Local { db: Database, path: Option<String> },
     Server(net::Client),
 }
 
+fn info(db: &Database, path: Option<&str>, json: bool) -> Result<(), String> {
+    let storage = if path.is_none() {
+        "Memory"
+    } else if db.is_paged() {
+        "Paged"
+    } else {
+        "Classic"
+    };
+    let cache = db.cache_bytes();
+    let schema = db.schema()?;
+    let file_bytes = path.map(|_| schema.bytes);
+    let tables = schema.tables.len();
+    let rows = schema.tables.iter().map(|t| t.rows as u64).sum::<u64>();
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "release": RELEASE, "path": path, "storage": storage,
+                "file_bytes": file_bytes, "cache_bytes": cache, "tables": tables, "rows": rows,
+            })
+        );
+    } else {
+        println!("OxiginDB {RELEASE}  ·  {storage}");
+        if let Some(path) = path {
+            println!("File         {}", printable(path));
+            println!("File size    {} bytes", schema.bytes);
+        }
+        if let Some(bytes) = cache {
+            if bytes.is_multiple_of(MIB) {
+                println!("Page cache   {} MiB", bytes / MIB);
+            } else {
+                println!("Page cache   {bytes} bytes");
+            }
+        }
+        println!("Tables       {tables}\nRows         {rows}");
+    }
+    Ok(())
+}
+
 impl Target {
+    fn info(&self, json: bool) -> Result<(), String> {
+        match self {
+            Self::Local { db, path } => info(db, path.as_deref(), json),
+            Self::Server(_) => {
+                Err("Storage information is available only in the local console.".into())
+            }
+        }
+    }
+
     fn execute(&self, sql: &str, json: bool) -> Result<(), String> {
         let sql = sql.trim_start_matches('\u{feff}');
         let start = Instant::now();
@@ -343,7 +453,7 @@ impl Target {
     }
 
     fn switch(&mut self, command: &str, arg: &str) -> Result<(), String> {
-        let Self::Local { db, memory } = self else {
+        let Self::Local { db, path: current } = self else {
             return Err(format!("{command} is available only in the local console."));
         };
         let path = arg.trim();
@@ -359,19 +469,19 @@ impl Target {
                 "Specify a database file. Example: {command} shop.oxdb"
             ));
         }
-        if *memory && !db.schema()?.tables.is_empty() {
+        if current.is_none() && !db.schema()?.tables.is_empty() {
             return Err(
                 "Switching would discard in-memory tables. Open the file in another console."
                     .into(),
             );
         }
         // Acquire the replacement first. On error the current database stays open.
-        *db = if command == ".create" {
-            Database::create(path)?
-        } else {
-            Database::open_existing(path)?
+        *db = match command {
+            ".create" => Database::create(path)?,
+            ".create-paged" => Database::create_paged(path, DEFAULT_CACHE)?,
+            _ => Database::open_existing(path)?,
         };
-        *memory = false;
+        *current = Some(path.to_owned());
         eprintln!("Using {}. Type .tables to list tables.", printable(path));
         Ok(())
     }
@@ -413,7 +523,13 @@ fn repl(mut target: Target, json: bool) -> Result<(), String> {
                 eprintln!("OxiginDB {RELEASE}");
                 continue;
             }
-            _ if pending.is_empty() && matches!(command, ".create" | ".open") => {
+            ".info" | ".status" if pending.is_empty() => {
+                if let Err(error) = target.info(json) {
+                    report(&error, json);
+                }
+                continue;
+            }
+            _ if pending.is_empty() && matches!(command, ".create" | ".create-paged" | ".open") => {
                 if let Err(error) = target.switch(command, arg) {
                     report(&error, json);
                 }
@@ -437,6 +553,43 @@ fn repl(mut target: Target, json: bool) -> Result<(), String> {
 }
 
 fn run(opts: Options) -> Result<(), String> {
+    if matches!(opts.mode, Mode::CreatePaged | Mode::MigratePaged) {
+        let path = opts.path.as_deref().ok_or("Missing destination.")?;
+        let cache = opts.cache.unwrap_or(DEFAULT_CACHE);
+        if opts.mode == Mode::MigratePaged {
+            let source = opts.source.as_deref().ok_or("Missing Classic database.")?;
+            let db = Database::open_existing(source)?;
+            if db.is_paged() {
+                return Err("The source is already Paged. Choose a Classic database.".into());
+            }
+            db.copy_to_paged(path, cache)?;
+        } else {
+            drop(Database::create_paged(path, cache)?);
+        }
+        if opts.json {
+            let mut result = serde_json::json!({
+                "created": path, "release": RELEASE, "storage": "Paged", "cache_bytes": cache
+            });
+            if let Some(source) = opts.source {
+                result["source"] = source.into();
+            }
+            println!("{result}");
+        } else {
+            let dest = printable(path);
+            let mib = cache / MIB;
+            if let Some(source) = opts.source {
+                println!(
+                    "OxiginDB {RELEASE}  ·  Copied '{}' to Paged database '{dest}' ({mib} MiB cache).",
+                    printable(&source)
+                );
+            } else {
+                println!(
+                    "OxiginDB {RELEASE}  ·  Created empty Paged database '{dest}' ({mib} MiB cache)."
+                );
+            }
+        }
+        return Ok(());
+    }
     if opts.mode == Mode::Create {
         let path = opts.path.as_deref().ok_or(CREATE_USAGE)?;
         drop(Database::create(path)?);
@@ -463,10 +616,15 @@ fn run(opts: Options) -> Result<(), String> {
         }
         return Ok(());
     }
-    let open = || match &opts.path {
-        None => Ok(Database::memory()),
-        Some(p) => Database::open(p),
+    let open = || match (&opts.path, opts.cache) {
+        (None, _) => Ok(Database::memory()),
+        (Some(p), Some(cache)) => Database::open_paged(p, cache),
+        (Some(p), None) if opts.mode == Mode::Info => Database::open_existing(p),
+        (Some(p), None) => Database::open(p),
     };
+    if opts.mode == Mode::Info {
+        return info(&open()?, opts.path.as_deref(), opts.json);
+    }
     if opts.mode == Mode::Serve {
         return net::serve(opts.port, open()?);
     }
@@ -489,7 +647,7 @@ fn run(opts: Options) -> Result<(), String> {
     } else {
         Target::Local {
             db: open()?,
-            memory: opts.path.is_none(),
+            path: opts.path,
         }
     };
     match input {
@@ -511,7 +669,7 @@ fn main() -> ExitCode {
     let json = args.iter().any(|s| s == "--json");
     let first = args.iter().find(|s| *s != "--json").map(String::as_str);
     let flag = match args.as_slice() {
-        [cmd, opt] if matches!(cmd.as_str(), "create" | "serve" | "connect") => Some(opt.as_str()),
+        [cmd, opt] if command(cmd).is_some() => Some(opt.as_str()),
         _ => first,
     };
     match flag {
@@ -578,6 +736,54 @@ mod tests {
     }
 
     #[test]
+    fn page_cache_arguments_are_bounded_and_local() {
+        let parse = |args: &str| options(args.split_whitespace().map(str::to_owned).collect());
+        for invalid in [
+            "create-paged",
+            "create-paged x 0",
+            "create-paged x 1025",
+            "create-paged x 2 --cache-mib 4",
+            "migrate-paged a",
+            "migrate-paged a b --port 4",
+            "status a --sql b",
+            "--memory --cache-mib 8",
+            "serve --cache-mib 1 --cache-mib 2",
+            "connect --cache-mib 8",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+        assert_eq!(
+            parse("create-paged file 1024").unwrap().cache,
+            Some(1024 * MIB)
+        );
+        assert_eq!(
+            parse("serve --db file --cache-mib 1").unwrap().cache,
+            Some(MIB)
+        );
+    }
+
+    #[test]
+    fn local_paged_switch_tracks_the_active_file_and_preserves_a_failed_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("my catalog.oxdb");
+        let file = file.to_str().unwrap();
+        let mut target = Target::Local {
+            db: Database::memory(),
+            path: None,
+        };
+        target
+            .switch(".create-paged", &format!("\"{file}\""))
+            .unwrap();
+        assert!(target.switch(".create-paged", file).is_err());
+        let Target::Local { db, path } = target else {
+            unreachable!()
+        };
+        assert_eq!(path.as_deref(), Some(file));
+        assert!(db.is_paged());
+        assert_eq!(db.cache_bytes(), Some(DEFAULT_CACHE));
+    }
+
+    #[test]
     fn local_switch_requires_a_valid_replacement_and_preserves_memory() {
         let temp = tempfile::tempdir().unwrap();
         let first = temp.path().join("first db.oxdb");
@@ -586,7 +792,7 @@ mod tests {
         let second = second.to_str().unwrap();
         let mut target = Target::Local {
             db: Database::memory(),
-            memory: true,
+            path: None,
         };
         assert!(target.switch(".open", second).is_err());
         assert!(!std::path::Path::new(second).exists());
@@ -607,7 +813,7 @@ mod tests {
         mem.execute("CREATE TABLE scratch (id INT)").unwrap();
         let mut active = Target::Local {
             db: mem,
-            memory: true,
+            path: None,
         };
         assert!(active.switch(".open", second).is_err());
         assert!(Database::open_existing(second).is_ok());

@@ -19,8 +19,19 @@ pub(crate) enum OpenMode {
     Existing,
 }
 
+/// Counts successful commit frames and durability barriers since open.
+/// File creation, repair and snapshot I/O are excluded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct CommitStats {
+    pub transactions: u64,
+    pub syncs: u64,
+    pub grouped_syncs: u64,
+    pub largest_group: usize,
+}
+
 #[derive(Debug)]
 pub struct Wal {
+    pub(crate) stats: CommitStats,
     file: File,
     bytes: u64,
     poisoned: bool,
@@ -68,7 +79,7 @@ fn valid_expr(expr: &Expr, depth: usize) -> bool {
     }
 }
 
-fn valid_mutation(stmt: &Statement) -> bool {
+pub(crate) fn valid_mutation(stmt: &Statement) -> bool {
     match stmt {
         Statement::Insert { rows, .. } => rows.iter().flatten().all(finite),
         Statement::Update {
@@ -89,6 +100,12 @@ fn valid_mutation(stmt: &Statement) -> bool {
 }
 
 impl Wal {
+    #[cfg(test)]
+    pub(crate) fn inject_stale_offset(&mut self) {
+        // Simulate an unexpected length mismatch without changing user data.
+        self.bytes += 1;
+    }
+
     /// Locks the file for the lifetime of this handle. If replay fails, the
     /// caller must discard its partially reconstructed in-memory state.
     pub fn open(
@@ -188,6 +205,7 @@ impl Wal {
             file,
             bytes,
             poisoned: false,
+            stats: CommitStats::default(),
         })
     }
 
@@ -207,30 +225,46 @@ impl Wal {
     }
 
     pub fn append(&mut self, statements: &[Statement]) -> Result<(), String> {
+        self.append_group(&[statements])
+    }
+
+    /// Keep a distinct v1 frame and offset-bound checksum per transaction.
+    /// No bytes are published until every payload is serializable and valid.
+    pub(crate) fn append_group(&mut self, batches: &[&[Statement]]) -> Result<(), String> {
         if self.poisoned {
             return Err("Writes disabled after an I/O error. Reopen the database.".into());
         }
-        if statements.is_empty() {
+        let mut frame = Vec::new();
+        let mut count = 0;
+        for &statements in batches {
+            if statements.is_empty() {
+                continue;
+            }
+            if !statements.iter().all(valid_mutation) {
+                return Err(
+                    "The transaction contains statements or values that cannot be stored.".into(),
+                );
+            }
+            let start = frame.len();
+            frame.resize(start + HEADER, 0);
+            serde_json::to_writer(&mut frame, statements)
+                .map_err(|e| format!("Could not serialize the transaction ({e})"))?;
+            let current = &mut frame[start..];
+            let len = current.len() - HEADER;
+            if len > MAX_PAYLOAD {
+                return Err("The transaction exceeds the 128 MiB log entry limit.".into());
+            }
+            let crc = crc32fast::hash(&current[HEADER..]);
+            current[..4].copy_from_slice(TAG);
+            current[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+            current[8..12].copy_from_slice(&crc.to_le_bytes());
+            let check = header_checksum(self.bytes + start as u64, current);
+            current[12..HEADER].copy_from_slice(&check);
+            count += 1;
+        }
+        if count == 0 {
             return Ok(());
         }
-        if !statements.iter().all(valid_mutation) {
-            return Err(
-                "The transaction contains statements or values that cannot be stored.".into(),
-            );
-        }
-        let mut frame = vec![0; HEADER];
-        serde_json::to_writer(&mut frame, statements)
-            .map_err(|e| format!("Could not serialize the transaction ({e})"))?;
-        let len = frame.len() - HEADER;
-        if len > MAX_PAYLOAD {
-            return Err("The transaction exceeds the 128 MiB log entry limit.".into());
-        }
-        let crc = crc32fast::hash(&frame[HEADER..]);
-        frame[..4].copy_from_slice(TAG);
-        frame[4..8].copy_from_slice(&(len as u32).to_le_bytes());
-        frame[8..12].copy_from_slice(&crc.to_le_bytes());
-        let check = header_checksum(self.bytes, &frame);
-        frame[12..HEADER].copy_from_slice(&check);
 
         self.poisoned = true;
         check_size(&self.file, self.bytes)?;
@@ -248,13 +282,17 @@ impl Wal {
                 .and_then(|_| self.file.seek(SeekFrom::Start(self.bytes)))
             {
                 return Err(format!(
-                    "Write failed ({write}). The status of the last transaction is unknown ({repair}). Reopen the database."
+                    "Write failed ({write}). The status of the pending transactions is unknown ({repair}). Reopen the database."
                 ));
             }
             self.poisoned = false;
             return Err(io_error(write));
         }
         self.bytes += frame.len() as u64;
+        self.stats.transactions += count as u64;
+        self.stats.syncs += 1;
+        self.stats.grouped_syncs += u64::from(count > 1);
+        self.stats.largest_group = self.stats.largest_group.max(count);
         self.poisoned = false;
         Ok(())
     }
@@ -264,6 +302,10 @@ impl Wal {
 /// file. Leaves incomplete trailing records untouched and refuses the move.
 pub fn validate_locked(mut file: &File) -> Result<(), String> {
     std::io::Seek::rewind(&mut file).map_err(io_error)?;
+    if crate::paged::validate_locked(file)? {
+        return Ok(());
+    }
+    file.rewind().map_err(io_error)?;
     let size = file.metadata().map_err(io_error)?.len();
     if recover(file, size, |_| Ok(()))? != size {
         return Err("Incomplete database file. Recover and back up the database first.".into());
@@ -272,7 +314,7 @@ pub fn validate_locked(mut file: &File) -> Result<(), String> {
 }
 
 fn recover(
-    file: &File,
+    file: impl Read,
     size: u64,
     mut replay: impl FnMut(Vec<Statement>) -> Result<(), String>,
 ) -> Result<u64, String> {
@@ -524,6 +566,48 @@ mod tests {
     }
 
     #[test]
+    fn grouped_commits_recover_every_complete_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("group.oxdb");
+        let mut wal = open(&path);
+        let a = [insert(1.)];
+        let b = [insert(2.), insert(3.)];
+        let c = [insert(4.)];
+        assert!(wal.append_group(&[&a, &[Statement::Begin], &b]).is_err());
+        assert_eq!(wal.bytes(), MAGIC.len() as u64);
+        wal.append_group(&[&a, &b, &c]).unwrap();
+        assert_eq!(
+            wal.stats,
+            CommitStats {
+                transactions: 3,
+                syncs: 1,
+                grouped_syncs: 1,
+                largest_group: 3
+            }
+        );
+        drop(wal);
+        let bytes = fs::read(&path).unwrap();
+        let batches = [a.to_vec(), b.to_vec(), c.to_vec()];
+        let mut ends = vec![MAGIC.len()];
+        for batch in &batches {
+            ends.push(ends.last().unwrap() + HEADER + serde_json::to_vec(batch).unwrap().len());
+        }
+        assert_eq!(*ends.last().unwrap(), bytes.len());
+        for stop in MAGIC.len()..=bytes.len() {
+            let mut cursor = std::io::Cursor::new(&bytes[..stop]);
+            let mut recovered = Vec::new();
+            let end = recover(&mut cursor, stop as u64, |batch| {
+                recovered.push(batch);
+                Ok(())
+            })
+            .unwrap();
+            let n = ends.partition_point(|&v| v <= stop) - 1;
+            assert_eq!(end as usize, ends[n]);
+            assert_eq!(&recovered, &batches[..n]);
+        }
+    }
+
+    #[test]
     fn failed_truncation_disallows_further_writes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.db");
@@ -532,6 +616,7 @@ mod tests {
             file: File::open(&path).unwrap(), // read-only to force both I/O failures
             bytes: MAGIC.len() as u64,
             poisoned: false,
+            stats: CommitStats::default(),
         };
         assert!(wal.append(&[insert(0.0)]).is_err());
         assert!(wal.poisoned);

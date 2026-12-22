@@ -8,6 +8,7 @@
 //! writes, even when the database was created by v0.1.0.
 use crate::model::{Column, DataType, QueryResult, Row, Statement, Value};
 use crate::query::matching_ids;
+pub use crate::rows::Rows;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry, btree_set};
 
 #[derive(Debug, Default, PartialEq)]
@@ -18,10 +19,12 @@ pub struct State {
 #[derive(Debug, Default, PartialEq)]
 pub struct Table {
     pub columns: Vec<Column>,
-    pub rows: BTreeMap<u64, Row>,
+    pub rows: Rows,
     pub indexes: BTreeMap<String, Index>,
     pub primary: Option<usize>,
     pub(crate) adaptive: crate::optimize::Adaptive,
+    pub(crate) vectors: crate::cache::Cache<String, crate::vector::Packed>,
+    pub(crate) integers: crate::cache::Cache<usize, crate::query::columnar::Column>,
     keys: BTreeMap<Value, u64>,
     next_id: u64,
 }
@@ -66,13 +69,20 @@ impl Iterator for Matches<'_> {
 
 impl ExactSizeIterator for Matches<'_> {}
 
+impl Posting {
+    fn ids(&self) -> Matches<'_> {
+        match self {
+            Self::One(id) => Matches::Single(Some(*id)),
+            Self::Many(ids) => Matches::Many(ids.iter()),
+        }
+    }
+}
+
 impl Index {
     fn lookup(&self, key: &Value) -> Matches<'_> {
-        match self.entries.get(key) {
-            None => Matches::Single(None),
-            Some(Posting::One(id)) => Matches::Single(Some(*id)),
-            Some(Posting::Many(ids)) => Matches::Many(ids.iter()),
-        }
+        self.entries
+            .get(key)
+            .map_or(Matches::Single(None), Posting::ids)
     }
 
     fn check(&self, name: &str, key: &Value, current: Option<u64>) -> Result<(), String> {
@@ -120,8 +130,13 @@ enum WriteMode {
 }
 
 fn convert(column: &Column, value: &Value, mode: WriteMode) -> Result<Value, String> {
+    Ok(conversion(column, value, mode)?.unwrap_or_else(|| value.clone()))
+}
+
+// None means the input value is already in its final representation.
+fn conversion(column: &Column, value: &Value, mode: WriteMode) -> Result<Option<Value>, String> {
     match (column.ty, value) {
-        (_, Value::Null) if column.nullable => Ok(Value::Null),
+        (_, Value::Null) if column.nullable => Ok(None),
         (_, Value::Null) => Err(format!("Column '{}' cannot be NULL.", column.name)),
         (DataType::Real, Value::Int(n)) => {
             let real = *n as f64;
@@ -133,12 +148,12 @@ fn convert(column: &Column, value: &Value, mode: WriteMode) -> Result<Value, Str
                     column.name
                 ));
             }
-            Ok(Value::Real(real.into()))
+            Ok(Some(Value::Real(real.into())))
         }
-        (DataType::Real, Value::Real(x)) if x.is_finite() => Ok(value.clone()),
+        (DataType::Real, Value::Real(x)) if x.is_finite() => Ok(None),
         (DataType::Int, Value::Int(_))
         | (DataType::Text, Value::Text(_))
-        | (DataType::Bool, Value::Bool(_)) => Ok(value.clone()),
+        | (DataType::Bool, Value::Bool(_)) => Ok(None),
         _ => Err(format!(
             "Column '{}' requires a value of type {}.",
             column.name, column.ty
@@ -147,6 +162,15 @@ fn convert(column: &Column, value: &Value, mode: WriteMode) -> Result<Value, Str
 }
 
 impl Table {
+    pub(crate) fn typed(&self, i: usize, value: &Value) -> Result<Value, String> {
+        convert(&self.columns[i], value, WriteMode::Live)
+    }
+    fn invalidate(&mut self) {
+        self.adaptive.clear();
+        self.vectors.clear();
+        self.integers.clear();
+    }
+
     fn create(mut columns: Vec<Column>) -> Result<Self, String> {
         if columns.is_empty() {
             return Err("A table must have at least one column.".into());
@@ -181,7 +205,10 @@ impl Table {
             .ok_or_else(|| format!("Unknown column '{name}'."))
     }
 
-    fn mapping<'a>(&self, names: impl Iterator<Item = &'a String>) -> Result<Vec<usize>, String> {
+    pub(crate) fn mapping<'a>(
+        &self,
+        names: impl Iterator<Item = &'a String>,
+    ) -> Result<Vec<usize>, String> {
         let mut seen = vec![false; self.columns.len()];
         names
             .map(|name| {
@@ -198,9 +225,32 @@ impl Table {
         self.primary == Some(col) || self.indexes.values().any(|idx| idx.col == col)
     }
 
-    /// Ordered traversal for queries sorted by the logical primary key.
-    pub(crate) fn primary_ids(&self) -> impl DoubleEndedIterator<Item = u64> + '_ {
-        self.keys.values().copied()
+    /// Ordered key groups. Reverse only the groups for DESC: inside a group
+    /// an ascending ID cursor preserves stable ties, including after updates.
+    pub(crate) fn key_groups(
+        &self,
+        col: usize,
+        bounds: (std::ops::Bound<&Value>, std::ops::Bound<&Value>),
+    ) -> Box<dyn DoubleEndedIterator<Item = (&Value, Matches<'_>)> + '_> {
+        if self.primary == Some(col) {
+            Box::new(
+                self.keys
+                    .range(bounds)
+                    .map(|(key, &id)| (key, Matches::Single(Some(id)))),
+            )
+        } else {
+            let index = self
+                .indexes
+                .values()
+                .find(|idx| idx.col == col)
+                .expect("Bound index missing");
+            Box::new(
+                index
+                    .entries
+                    .range(bounds)
+                    .map(|(key, ids)| (key, ids.ids())),
+            )
+        }
     }
 
     pub(crate) fn primary_from(&self, lower: Value) -> impl Iterator<Item = u64> + '_ {
@@ -211,6 +261,15 @@ impl Table {
     /// Callers must normalize lookup keys to the column type first.
     pub fn lookup(&self, col: usize, key: &Value) -> Option<Matches<'_>> {
         if self.primary == Some(col) {
+            // An affine prediction is cheap on sequential INTEGER keys. Treat
+            // it only as a hint and verify the actual key, including after
+            // deletion, key changes, rollback, snapshot repacking or replay.
+            if let Value::Int(n) = key {
+                let id = self.rows.predict(*n);
+                if self.rows.get(&id).is_some_and(|row| row[col] == *key) {
+                    return Some(Matches::Single(Some(id)));
+                }
+            }
             Some(Matches::Single(self.keys.get(key).copied()))
         } else {
             self.indexes
@@ -220,30 +279,58 @@ impl Table {
         }
     }
 
-    fn check_keys(&self, row: &Row, current: Option<u64>) -> Result<(), String> {
-        if let Some(i) = self.primary
-            && let Some(&id) = self.keys.get(&row[i])
-            && Some(id) != current
-        {
-            return Err(format!(
-                "Duplicate primary key in column '{}'.",
-                self.columns[i].name
-            ));
-        }
-        for (name, index) in &self.indexes {
-            index.check(name, &row[index.col], current)?;
+    // UPDATE assignments are literals. If the statement affects multiple
+    // rows, one non-NULL constant cannot satisfy a uniqueness constraint.
+    fn validate_update(&self, ids: &[u64], cols: &[usize], values: &[Value]) -> Result<(), String> {
+        let Some(&first) = ids.first() else {
+            return Ok(());
+        };
+        for (&col, key) in cols.iter().zip(values) {
+            if self.primary == Some(col)
+                && (ids.len() > 1 || self.keys.get(key).is_some_and(|&other| other != first))
+            {
+                return Err(format!(
+                    "Duplicate primary key in column '{}'.",
+                    self.columns[col].name
+                ));
+            }
+            for (name, index) in &self.indexes {
+                if index.col == col && index.unique && *key != Value::Null {
+                    if ids.len() > 1 {
+                        return Err(format!("Duplicate value for unique index '{name}'."));
+                    }
+                    index.check(name, key, Some(first))?;
+                }
+            }
         }
         Ok(())
     }
 
-    // Both forward execution and undo pass through this single write path.
+    /// The caller has checked every constraint before the first change.
+    /// Swap only the assigned cells. The same operation restores the old
+    /// values on abort without ever cloning untouched payloads.
+    fn swap_cells(&mut self, id: u64, cols: &[usize], values: &mut [Value]) {
+        let row = self.rows.cells_mut(id);
+        for (&col, new) in cols.iter().zip(values) {
+            let old = &mut row[col];
+            if old != new {
+                if self.primary == Some(col) {
+                    self.keys.remove(old);
+                    self.keys.insert(new.clone(), id);
+                }
+                for index in self.indexes.values_mut().filter(|i| i.col == col) {
+                    index.remove(old, id);
+                    index.add(new, id);
+                }
+            }
+            std::mem::swap(old, new);
+        }
+    }
+
+    // Deletes and their undo maintain the same physical indexes.
     // Only touch an index when its key actually changes.
     fn write(&mut self, id: u64, new: Option<Row>) -> Option<Row> {
-        let entry = self.rows.entry(id);
-        let old = match &entry {
-            Entry::Occupied(e) => Some(e.get()),
-            Entry::Vacant(_) => None,
-        };
+        let old = self.rows.get(&id);
         if let Some(i) = self.primary {
             let before = old.map(|r| &r[i]);
             let after = new.as_ref().map(|r| &r[i]);
@@ -268,15 +355,38 @@ impl Table {
                 }
             }
         }
-        match (entry, new) {
-            (Entry::Vacant(e), Some(row)) => {
-                e.insert(row);
-                None
-            }
-            (Entry::Occupied(mut e), Some(row)) => Some(e.insert(row)),
-            (Entry::Occupied(e), None) => Some(e.remove()),
-            (Entry::Vacant(_), None) => unreachable!("Missing row during deletion"),
+        self.rows.replace(id, new)
+    }
+
+    fn append(&mut self, row: Row) -> Result<(), String> {
+        let id = self.next_id;
+        // Check the fallible secondary constraints before changing a map.
+        // The vacant primary entry performs one traversal for check + insert.
+        for (name, index) in &self.indexes {
+            index.check(name, &row[index.col], None)?;
         }
+        if let Some(col) = self.primary {
+            match self.keys.entry(row[col].clone()) {
+                Entry::Vacant(e) => {
+                    e.insert(id);
+                }
+                Entry::Occupied(_) => {
+                    return Err(format!(
+                        "Duplicate primary key in column '{}'.",
+                        self.columns[col].name
+                    ));
+                }
+            }
+            if let Value::Int(n) = row[col] {
+                self.rows.align(n, id);
+            }
+        }
+        for index in self.indexes.values_mut() {
+            index.add(&row[index.col], id)
+        }
+        self.rows.replace(id, Some(row));
+        self.next_id += 1;
+        Ok(())
     }
 
     fn insert(&mut self, columns: &[String], rows: &[Row], mode: WriteMode) -> Result<(), String> {
@@ -295,6 +405,7 @@ impl Table {
         self.next_id
             .checked_add(rows.len() as u64)
             .ok_or("No more row IDs available.")?;
+        self.rows.reserve(rows.len())?;
         for (number, source) in rows.iter().enumerate() {
             if source.len() != order.len() {
                 return Err(format!(
@@ -308,9 +419,7 @@ impl Table {
             for (&i, value) in order.iter().zip(source) {
                 row[i] = convert(&self.columns[i], value, mode)?;
             }
-            self.check_keys(&row, None)?;
-            self.write(self.next_id, Some(row));
-            self.next_id += 1;
+            self.append(row)?;
         }
         Ok(())
     }
@@ -327,6 +436,12 @@ enum Change {
     RestoreIndex(String, String, Index),
     Truncate(String, u64),
     RestoreRows(String, Vec<(u64, Row)>),
+    RestoreCells {
+        table: String,
+        ids: Vec<u64>,
+        columns: Vec<usize>,
+        previous: Vec<Value>,
+    },
 }
 
 fn done(plan: String, affected: usize) -> QueryResult {
@@ -338,12 +453,15 @@ fn done(plan: String, affected: usize) -> QueryResult {
 }
 
 impl State {
-    fn table_mut(&mut self, name: &str) -> Result<&mut Table, String> {
-        let table = self
-            .tables
+    fn relation(&mut self, name: &str) -> Result<&mut Table, String> {
+        self.tables
             .get_mut(name)
-            .ok_or_else(|| format!("Unknown table '{name}'."))?;
-        table.adaptive.clear();
+            .ok_or_else(|| format!("Unknown table '{name}'."))
+    }
+
+    fn table_mut(&mut self, name: &str) -> Result<&mut Table, String> {
+        let table = self.relation(name)?;
+        table.invalidate();
         Ok(table)
     }
 
@@ -361,8 +479,37 @@ impl State {
     /// Old log entries may contain an integer that was implicitly rounded
     /// when stored as REAL. Reproduce the committed value on recovery only.
     /// The caller discards the entire state if any replay step fails.
-    pub(crate) fn replay(&mut self, stmt: &Statement) -> Result<(), String> {
-        self.mutate(stmt, &mut Vec::new(), WriteMode::Replay)?;
+    pub(crate) fn replay(&mut self, stmt: Statement) -> Result<(), String> {
+        if let Statement::Insert {
+            table,
+            columns,
+            rows,
+        } = stmt
+        {
+            let t = self.table_mut(&table)?;
+            if !columns.is_empty() {
+                return t.insert(&columns, &rows, WriteMode::Replay);
+            }
+            // Deserialization already owns each row. Reuse its buffers, and
+            // keep the legacy INTEGER -> REAL replay conversion where needed.
+            t.next_id
+                .checked_add(rows.len() as u64)
+                .ok_or("No more row IDs available.")?;
+            t.rows.reserve(rows.len())?;
+            for mut row in rows {
+                if row.len() != t.columns.len() {
+                    return Err("Logged row width does not match the table.".into());
+                }
+                for (value, col) in row.iter_mut().zip(&t.columns) {
+                    if let Some(coerced) = conversion(col, value, WriteMode::Replay)? {
+                        *value = coerced;
+                    }
+                }
+                t.append(row)?;
+            }
+            return Ok(());
+        }
+        self.mutate(&stmt, &mut Vec::new(), WriteMode::Replay)?;
         Ok(())
     }
 
@@ -397,7 +544,7 @@ impl State {
                     }
                     return Err(format!("Unknown table '{table}'."));
                 };
-                relation.adaptive.clear();
+                relation.invalidate();
                 undo.push(Undo(Change::RestoreTable(
                     table.clone(),
                     Box::new(relation),
@@ -424,7 +571,7 @@ impl State {
                     unique: *unique,
                     entries: BTreeMap::new(),
                 };
-                for (&id, row) in &relation.rows {
+                for (id, row) in relation.rows.iter() {
                     index.check(name, &row[col], None)?;
                     index.add(&row[col], id);
                 }
@@ -435,7 +582,7 @@ impl State {
             DropIndex { name, if_exists } => {
                 for (table, relation) in &mut self.tables {
                     if let Some(index) = relation.indexes.remove(name) {
-                        relation.adaptive.clear();
+                        relation.invalidate();
                         undo.push(Undo(Change::RestoreIndex(
                             table.clone(),
                             name.clone(),
@@ -464,30 +611,42 @@ impl State {
                 assignments,
                 filter,
             } => {
-                let relation = self.table_mut(table)?;
-                let indices = relation.mapping(assignments.iter().map(|(name, _)| name))?;
-                let replacements = indices
-                    .into_iter()
+                let relation = self.relation(table)?;
+                let columns = relation.mapping(assignments.iter().map(|(name, _)| name))?;
+                if columns.is_empty() {
+                    return Err("UPDATE requires at least one assignment.".into());
+                }
+                let replacements = columns
+                    .iter()
                     .zip(assignments)
-                    .map(|(i, (_, v))| {
-                        convert(&relation.columns[i], v, mode).map(|value| (i, value))
-                    })
+                    .map(|(&i, (_, v))| convert(&relation.columns[i], v, mode))
                     .collect::<Result<Vec<_>, _>>()?;
                 let ids = matching_ids(relation, table, filter.as_ref())?;
                 let count = ids.len();
-                let mut previous = Vec::with_capacity(count);
-                for id in ids {
-                    let mut row = relation.rows[&id].clone();
-                    for (i, value) in &replacements {
-                        row[*i].clone_from(value);
+                relation.validate_update(&ids, &columns, &replacements)?;
+                if count > 0 {
+                    let width = columns.len();
+                    let mut previous = Vec::new();
+                    previous
+                        .try_reserve_exact(count.checked_mul(width).ok_or("Update is too large.")?)
+                        .map_err(|_| "Insufficient memory for update history.")?;
+                    // An update preserves row identity and ordinal position,
+                    // so unrelated indexes and integer blocks remain valid.
+                    relation.adaptive.invalidate(&columns);
+                    relation.integers.invalidate(&columns);
+                    relation.vectors.clear();
+                    for &id in &ids {
+                        let start = previous.len();
+                        previous.extend_from_slice(&replacements);
+                        relation.swap_cells(id, &columns, &mut previous[start..]);
                     }
-                    if let Err(e) = relation.check_keys(&row, Some(id)) {
-                        undo.push(Undo(Change::RestoreRows(table.clone(), previous)));
-                        return Err(e);
-                    }
-                    previous.push((id, relation.write(id, Some(row)).unwrap()));
+                    undo.push(Undo(Change::RestoreCells {
+                        table: table.clone(),
+                        ids,
+                        columns,
+                        previous,
+                    }));
                 }
-                undo.push(Undo(Change::RestoreRows(table.clone(), previous)));
                 Ok(done(format!("UPDATE · {table}"), count))
             }
             Delete { table, filter } => {
@@ -498,6 +657,7 @@ impl State {
                     .into_iter()
                     .map(|id| (id, relation.write(id, None).unwrap()))
                     .collect();
+                relation.rows.reclaim();
                 undo.push(Undo(Change::RestoreRows(table.clone(), previous)));
                 Ok(done(format!("DELETE · {table}"), count))
             }
@@ -530,6 +690,22 @@ impl State {
                         relation.write(id, None);
                     }
                     relation.next_id = start;
+                    relation.rows.truncate(start);
+                }
+                Change::RestoreCells {
+                    table,
+                    ids,
+                    columns,
+                    mut previous,
+                } => {
+                    let relation = self.table_mut(&table).unwrap();
+                    for (id, values) in ids
+                        .into_iter()
+                        .zip(previous.chunks_exact_mut(columns.len()))
+                        .rev()
+                    {
+                        relation.swap_cells(id, &columns, values);
+                    }
                 }
                 Change::RestoreRows(table, previous) => {
                     let relation = self.table_mut(&table).unwrap();

@@ -143,7 +143,7 @@ impl Tool {
                 json!({"indexes":objects(json!({"table":text,"column":text,"rows":integer,"hits":integer}))})
             }
             "query" => {
-                json!({"columns":{"type":"array","items":text},"rows":{"type":"array","items":{"type":"array"}},"total":integer,"truncated":boolean,"plan":text})
+                json!({"columns":{"type":"array","items":text},"rows":{"type":"array","items":{"type":"array"}},"total":integer,"total_capped":boolean,"truncated":boolean,"plan":text})
             }
             "vectors" => {
                 json!({"collections":objects(json!({"name":text,"dimensions":integer,"count":integer}))})

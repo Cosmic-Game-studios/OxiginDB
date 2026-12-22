@@ -109,13 +109,71 @@ impl Store {
         }
     }
 
+    fn get<T>(
+        &self,
+        db: &Database,
+        key: Value,
+        decode: impl FnOnce(&Row) -> Result<Option<T>, String>,
+    ) -> Result<Option<T>, String> {
+        if let Some(disk) = &db.disk {
+            return disk.read(|tx| {
+                if self.table(&tx.layout()?)?.is_none() {
+                    return Ok(None);
+                }
+                match tx.get(self.name, &key)? {
+                    Some(row) => decode(&row),
+                    None => Ok(None),
+                }
+            });
+        }
+        self.read(db, |table| match find(table, &key) {
+            Some(row) => decode(row),
+            None => Ok(None),
+        })
+    }
+
+    // The limit counts live, matching results, not raw records visited.
+    fn paged_list<T>(
+        &self,
+        tx: &mut crate::paged::Tx<'_>,
+        prefix: &str,
+        limit: usize,
+        mut decode: impl FnMut(&Row) -> Result<Option<T>, String>,
+    ) -> Result<Vec<T>, String> {
+        let mut results = Vec::new();
+        if self.table(&tx.layout()?)?.is_some() && limit > 0 {
+            tx.prefix(self.name, prefix, |row| {
+                if let Some(item) = decode(row)? {
+                    results.push(item);
+                }
+                Ok(results.len() < limit)
+            })?;
+        }
+        Ok(results)
+    }
+
     // Bind all user data as typed values. The one write lock covers lookup,
     // optional table creation and the durable commit, including on first use.
     fn put(&self, db: &Database, row: Row) -> Result<(), String> {
+        if let Some(disk) = &db.disk {
+            return disk.write(|tx| {
+                let exists = self.table(&tx.layout()?)?.is_some();
+                let replace = exists && tx.get(self.name, &row[0])?.is_some();
+                tx.execute(&self.put_batch(row, exists, replace))?;
+                Ok(())
+            });
+        }
         let mut inner = db.inner.write().map_err(|_| LOCK_ERR)?;
         let table = self.table(&inner.state)?;
+        let replace = table.and_then(|t| find(t, &row[0])).is_some();
+        let batch = self.put_batch(row, table.is_some(), replace);
+        Database::execute_locked(&mut inner, &batch, false)?;
+        Ok(())
+    }
+
+    fn put_batch(&self, row: Row, exists: bool, replace: bool) -> Vec<Statement> {
         let mut batch = Vec::with_capacity(2);
-        if table.and_then(|t| find(t, &row[0])).is_some() {
+        if replace {
             let mut cells = row.into_iter();
             let key = cells.next().unwrap();
             let assignments = self.fields[1..]
@@ -129,7 +187,7 @@ impl Store {
                 filter: Some(self.matches(key)),
             });
         } else {
-            if table.is_none() {
+            if !exists {
                 batch.push(self.create());
             }
             batch.push(Statement::Insert {
@@ -138,8 +196,7 @@ impl Store {
                 rows: vec![row],
             });
         }
-        Database::execute_locked(&mut inner, &batch, false)?;
-        Ok(())
+        batch
     }
 
     fn delete(
@@ -148,16 +205,29 @@ impl Store {
         key: Value,
         visible: impl FnOnce(&Row) -> Result<bool, String>,
     ) -> Result<bool, String> {
+        let delete = |key| Statement::Delete {
+            table: self.name.into(),
+            filter: Some(self.matches(key)),
+        };
+        if let Some(disk) = &db.disk {
+            return disk.write(|tx| {
+                if self.table(&tx.layout()?)?.is_none() {
+                    return Ok(false);
+                }
+                let Some(row) = tx.get(self.name, &key)? else {
+                    return Ok(false);
+                };
+                let existed = visible(&row)?;
+                tx.execute(&[delete(key)])?;
+                Ok(existed)
+            });
+        }
         let mut inner = db.inner.write().map_err(|_| LOCK_ERR)?;
         let Some(row) = self.table(&inner.state)?.and_then(|t| find(t, &key)) else {
             return Ok(false);
         };
         let existed = visible(row)?;
-        let delete = Statement::Delete {
-            table: self.name.into(),
-            filter: Some(self.matches(key)),
-        };
-        Database::execute_locked(&mut inner, &[delete], false)?;
+        Database::execute_locked(&mut inner, &[delete(key)], false)?;
         Ok(existed)
     }
 }
@@ -191,26 +261,38 @@ fn now_ms() -> Result<i64, String> {
         .map_err(|_| "The system clock is out of range.".into())
 }
 
-fn expires_at(row: &Row) -> Option<i64> {
-    match row[2] {
-        Value::Int(deadline) => Some(deadline),
-        _ => None,
+fn kv_fields(row: &Row) -> Result<(&str, &str, Option<i64>), String> {
+    let [Value::Text(key), Value::Text(value), expiry] = row.as_slice() else {
+        return Err("Invalid stored key-value row.".into());
+    };
+    match expiry {
+        Value::Int(deadline) => Ok((key, value, Some(*deadline))),
+        Value::Null => Ok((key, value, None)),
+        _ => Err("Invalid stored key expiration.".into()),
     }
 }
 
-fn entry(row: &Row, now: i64) -> Option<KvEntry> {
-    let expires_at_ms = expires_at(row);
+fn entry(row: &Row, now: i64) -> Result<Option<KvEntry>, String> {
+    let (key, value, expires_at_ms) = kv_fields(row)?;
     if expires_at_ms.is_some_and(|deadline| deadline <= now) {
-        return None;
+        return Ok(None);
     }
-    let [Value::Text(key), Value::Text(value), _] = row.as_slice() else {
-        return None;
-    };
-    Some(KvEntry {
-        key: key.clone(),
-        value: value.clone(),
+    Ok(Some(KvEntry {
+        key: key.into(),
+        value: value.into(),
         expires_at_ms,
-    })
+    }))
+}
+
+fn purge(now: i64) -> Statement {
+    Statement::Delete {
+        table: KV.name.into(),
+        filter: Some(Expr::Compare(
+            Operand::Column("expires_at_ms".into()),
+            Op::Le,
+            Operand::Literal(Value::Int(now)),
+        )),
+    }
 }
 
 // Length in UTF-8 bytes keeps the compound key unambiguous even if either
@@ -225,7 +307,7 @@ fn doc_key(collection: &str, id: &str) -> Result<Value, String> {
     Ok(Value::Text(collection_prefix(collection)? + id))
 }
 
-fn document(row: &Row) -> Result<Document, String> {
+fn document_fields(row: &Row) -> Result<(&str, &str, &str), String> {
     let [
         key,
         Value::Text(collection),
@@ -238,14 +320,19 @@ fn document(row: &Row) -> Result<Document, String> {
     if *key != doc_key(collection, id)? {
         return Err("Inconsistent document key.".into());
     }
+    Ok((collection, id, text))
+}
+
+fn document(row: &Row) -> Result<Document, String> {
+    let (collection, id, text) = document_fields(row)?;
     let document: Json =
         serde_json::from_str(text).map_err(|e| format!("Invalid stored JSON: {e}"))?;
     if !document.is_object() {
         return Err("A stored document must be a JSON object.".into());
     }
     Ok(Document {
-        collection: collection.clone(),
-        id: id.clone(),
+        collection: collection.into(),
+        id: id.into(),
         document,
     })
 }
@@ -302,20 +389,23 @@ impl Database {
 
     pub fn kv_get(&self, key: &str) -> Result<Option<KvEntry>, String> {
         required(key, "Key")?;
-        KV.read(self, |table| {
-            let now = now_ms()?;
-            Ok(find(table, &Value::Text(key.into())).and_then(|r| entry(r, now)))
-        })
+        KV.get(self, Value::Text(key.into()), |row| entry(row, now_ms()?))
     }
 
     /// Literal, case-sensitive prefix. The limit applies after expiration.
     pub fn kv_list(&self, prefix: &str, limit: usize) -> Result<Vec<KvEntry>, String> {
+        if let Some(disk) = &self.disk {
+            return disk.read(|tx| {
+                let now = now_ms()?;
+                KV.paged_list(tx, prefix, limit, |row| entry(row, now))
+            });
+        }
         KV.read(self, |table| {
             let now = now_ms()?;
-            Ok(prefixed(table, prefix)
-                .filter_map(|row| entry(row, now))
+            prefixed(table, prefix)
+                .filter_map(|row| entry(row, now).transpose())
                 .take(limit)
-                .collect())
+                .collect()
         })
     }
 
@@ -324,34 +414,36 @@ impl Database {
         required(key, "Key")?;
         KV.delete(self, Value::Text(key.into()), |row| {
             let now = now_ms()?;
-            Ok(expires_at(row).is_none_or(|deadline| deadline > now))
+            Ok(kv_fields(row)?.2.is_none_or(|deadline| deadline > now))
         })
     }
 
     /// Remove expired rows in one transaction. Reads never write to the log.
     pub fn kv_purge_expired(&self) -> Result<usize, String> {
+        if let Some(disk) = &self.disk {
+            return disk.write(|tx| {
+                if KV.table(&tx.layout()?)?.is_none() {
+                    return Ok(0);
+                }
+                Ok(tx.execute(&[purge(now_ms()?)])?.affected)
+            });
+        }
         let mut inner = self.inner.write().map_err(|_| LOCK_ERR)?;
         let Some(table) = KV.table(&inner.state)? else {
             return Ok(0);
         };
         let now = now_ms()?;
-        if !table
-            .rows
-            .values()
-            .any(|row| expires_at(row).is_some_and(|t| t <= now))
-        {
+        let mut expired = false;
+        for row in table.rows.values() {
+            if kv_fields(row)?.2.is_some_and(|t| t <= now) {
+                expired = true;
+                break;
+            }
+        }
+        if !expired {
             return Ok(0);
         }
-        let filter = Expr::Compare(
-            Operand::Column("expires_at_ms".into()),
-            Op::Le,
-            Operand::Literal(Value::Int(now)),
-        );
-        let stmt = Statement::Delete {
-            table: KV.name.into(),
-            filter: Some(filter),
-        };
-        Ok(Self::execute_locked(&mut inner, &[stmt], false)?.affected)
+        Ok(Self::execute_locked(&mut inner, &[purge(now)], false)?.affected)
     }
 
     /// Insert or fully replace a JSON object at the given collection and ID.
@@ -376,7 +468,7 @@ impl Database {
 
     pub fn doc_get(&self, collection: &str, id: &str) -> Result<Option<Document>, String> {
         let key = doc_key(collection, id)?;
-        DOCS.read(self, |table| find(table, &key).map(document).transpose())
+        DOCS.get(self, key, |row| document(row).map(Some))
     }
 
     /// Return documents by ascending ID. A filter matches exact JSON values
@@ -393,15 +485,18 @@ impl Database {
         {
             return Err("A document path cannot contain empty segments.".into());
         }
+        let decode = |row: &Row| {
+            let doc = document(row)?;
+            let matches = filter
+                .is_none_or(|(path, expected)| path_value(&doc.document, path) == Some(expected));
+            Ok(matches.then_some(doc))
+        };
+        if let Some(disk) = &self.disk {
+            return disk.read(|tx| DOCS.paged_list(tx, &prefix, limit, decode));
+        }
         DOCS.read(self, |table| {
             prefixed(table, &prefix)
-                .map(document)
-                .filter(|result| match (result, filter) {
-                    (Ok(doc), Some((path, expected))) => {
-                        path_value(&doc.document, path) == Some(expected)
-                    }
-                    _ => true,
-                })
+                .filter_map(|row| decode(row).transpose())
                 .take(limit)
                 .collect()
         })
@@ -413,6 +508,21 @@ impl Database {
 
     /// Collection names are derived from the currently stored documents.
     pub fn doc_collections(&self) -> Result<Vec<String>, String> {
+        if let Some(disk) = &self.disk {
+            return disk.read(|tx| {
+                let mut names = BTreeSet::new();
+                if DOCS.table(&tx.layout()?)?.is_some() {
+                    tx.prefix(DOCS.name, "", |row| {
+                        let (name, _, _) = document_fields(row)?;
+                        if !names.contains(name) {
+                            names.insert(name.to_owned());
+                        }
+                        Ok(true)
+                    })?;
+                }
+                Ok(names.into_iter().collect())
+            });
+        }
         DOCS.read(self, |table| {
             let names: BTreeSet<_> = table
                 .rows
@@ -431,6 +541,101 @@ impl Database {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn paged_values_and_documents_preserve_order_filters_and_ttl() -> Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stores.oxdb");
+        let db = Database::create_paged(&path, 4 * 1024 * 1024)?;
+        assert!(db.kv_get("missing")?.is_none());
+        assert!(!db.kv_delete("missing")?);
+        assert_eq!(db.kv_purge_expired()?, 0);
+        assert!(db.doc_get("c", "i")?.is_none());
+        assert!(!db.doc_delete("c", "i")?);
+        assert!(db.doc_collections()?.is_empty());
+        assert!(db.schema()?.tables.is_empty());
+
+        for key in ["p%_3", "pXX", "p%_1", "p%_2", "p%_0"] {
+            db.kv_set(key, key, None)?;
+        }
+        db.kv_set("p%_3", "renewed", Some(3600))?;
+        let renewed = db.kv_get("p%_3")?.unwrap();
+        assert!(renewed.expires_at_ms.is_some());
+        db.execute("UPDATE __oxigin_kv_v1 SET expires_at_ms=1 WHERE key < 'p%_2'")?;
+        let text = "Ω'; DROP TABLE __oxigin_kv_v1; --";
+        db.doc_put("α:b", "c", &json!({"note":text}))?;
+        db.doc_put("α", "b:c", &json!({"a":[{"n":"3"}]}))?;
+        db.doc_put("α", "b:d", &json!({}))?;
+        let updated = json!({"a":[{"n":3}], "other": null, "note":text});
+        db.doc_put("α", "b:d", &updated)?;
+        db.doc_put("α", "b:e", &json!({"a":[{"n":3}]}))?;
+        drop(db);
+
+        let db = Database::open_existing(&path)?;
+        assert_eq!(db.kv_get("p%_3")?, Some(renewed));
+        assert!(db.kv_get("p%_1")?.is_none());
+        assert!(db.kv_list("", 0)?.is_empty());
+        assert_eq!(db.kv_list("p%_", 1)?[0].key, "p%_2");
+        assert_eq!(db.kv_list("p%_", usize::MAX)?.len(), 2);
+        assert!(!db.kv_delete("p%_0")?);
+        assert_eq!(db.kv_purge_expired()?, 1);
+        assert_eq!(db.kv_purge_expired()?, 0);
+        db.kv_set("p%_3", text, None)?;
+        assert!(db.kv_delete("p%_2")?);
+        assert!(!db.kv_delete("p%_2")?);
+        assert_eq!(db.doc_collections()?, ["α", "α:b"]);
+        assert_eq!(db.doc_get("α:b", "c")?.unwrap().document["note"], text);
+        assert!(db.doc_list("α", None, 0)?.is_empty());
+        let docs = db.doc_list("α", Some(("a.0.n", &json!(3))), 1)?;
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].id, "b:d");
+        assert_eq!(docs[0].document, updated);
+        assert_eq!(db.doc_list("α", Some(("other", &Json::Null)), 10)?, docs);
+        assert!(db.doc_delete("α:b", "c")?);
+        assert!(!db.doc_delete("α:b", "c")?);
+        drop(db);
+
+        let db = Database::open_existing(&path)?;
+        assert_eq!(db.doc_collections()?, ["α"]);
+        assert_eq!(db.doc_list("α", None, 10)?.len(), 3);
+        assert_eq!(db.kv_list("", 10)?.len(), 2);
+        let permanent = db.kv_get("p%_3")?.unwrap();
+        assert_eq!(permanent.value, text);
+        assert!(permanent.expires_at_ms.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn paged_stores_check_schemas_and_constraints_before_changes() -> Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reserved.oxdb");
+        let db = Database::create_paged(&path, 4 * 1024 * 1024)?;
+        db.execute(
+            "CREATE TABLE __oxigin_kv_v1(key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at_ms TEXT);
+             CREATE TABLE __oxigin_documents_v1(doc_key TEXT PRIMARY KEY, collection TEXT NOT NULL,
+                id TEXT NOT NULL, document TEXT);
+             INSERT INTO __oxigin_kv_v1 VALUES ('k','old','0');
+             INSERT INTO __oxigin_documents_v1 VALUES ('1:c:i','c','i',NULL)",
+        )?;
+        assert!(db.kv_get("k").is_err());
+        assert!(db.kv_list("", 0).is_err());
+        assert!(db.kv_delete("k").is_err());
+        assert!(db.kv_set("k", "new", None).is_err());
+        assert!(db.kv_purge_expired().is_err());
+        assert!(db.doc_get("c", "i").is_err());
+        assert!(db.doc_list("c", None, 1).is_err());
+        assert!(db.doc_delete("c", "i").is_err());
+        assert!(db.doc_collections().is_err());
+        assert!(db.doc_put("c", "i", &json!({})).is_err());
+        assert!(db.schema()?.tables.iter().all(|t| t.rows == 1));
+        db.execute("DROP TABLE __oxigin_kv_v1")?;
+        db.kv_set("a", "one", None)?;
+        db.kv_set("b", "two", None)?;
+        db.execute("CREATE UNIQUE INDEX only_one ON __oxigin_kv_v1(value)")?;
+        assert!(db.kv_set("b", "one", None).is_err());
+        assert_eq!(db.kv_get("b")?.unwrap().value, "two");
+        Ok(())
+    }
 
     #[test]
     fn misses_and_invalid_requests_leave_an_empty_store_untouched() {
@@ -579,14 +784,28 @@ mod tests {
 
     #[test]
     fn concurrent_first_use_and_replacement_are_atomic() {
-        let db = Database::memory();
+        check_concurrent_writes(Database::memory(), 10);
+    }
+
+    #[test]
+    fn paged_first_use_and_replacement_are_atomic() -> Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("concurrent.oxdb");
+        check_concurrent_writes(Database::create_paged(&path, 4 * 1024 * 1024)?, 2);
+        let db = Database::open_existing(path)?;
+        assert_eq!(db.kv_list("", 10)?.len(), 1);
+        assert_eq!(db.doc_list("c", None, 10)?.len(), 1);
+        Ok(())
+    }
+
+    fn check_concurrent_writes(db: Database, rounds: usize) {
         let gate = std::sync::Barrier::new(8);
         std::thread::scope(|s| {
             for worker in 0..8 {
                 let (db, gate) = (&db, &gate);
                 s.spawn(move || {
                     gate.wait();
-                    for n in 0..10 {
+                    for n in 0..rounds {
                         db.kv_set("shared", &worker.to_string(), None).unwrap();
                         assert!(db.kv_get("shared").unwrap().is_some());
                         db.doc_put("c", "shared", &json!({"worker":worker,"rev":n}))
@@ -599,6 +818,6 @@ mod tests {
         assert_eq!(db.kv_list("", 10).unwrap().len(), 1);
         let docs = db.doc_list("c", None, 10).unwrap();
         assert_eq!(docs.len(), 1);
-        assert_eq!(docs[0].document["rev"], 9);
+        assert_eq!(docs[0].document["rev"], rounds - 1);
     }
 }

@@ -13,7 +13,8 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use oxigindb::{Database, RELEASE};
+use catalog::Selection;
+use oxigindb::{Database, RELEASE, SqlBatch, Statement};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use std::{
     collections::HashMap,
@@ -29,12 +30,30 @@ use tokio::{net::TcpListener, sync::Semaphore};
 use workspace::{Reply, Workspace};
 
 const BODY_LIMIT: usize = 8 * 1024 * 1024;
+const ROW_LIMIT: usize = 1_000;
+const ROW_PROBE: usize = ROW_LIMIT + 1;
 const MAX_SESSIONS: usize = 32;
 const IDLE: Duration = Duration::from_secs(3600);
 const BOOT_WINDOW: Duration = Duration::from_secs(60);
 const HELP: &str = "OxiginWeb [--db PATH] [--port 7433] [--no-open]\n\
     OxiginWeb --generate-key   Print one new API key and exit.\n\
     Default database: Daten/Web.oxdb next to the executable. Use port 0 for an available port.";
+
+// Read one extra row to distinguish a complete page from a truncated one.
+// Only report an inexact total if we tightened the final SELECT's own LIMIT
+// and execution actually reached that ceiling.
+fn web_batch(sql: &str) -> Result<(SqlBatch, bool), String> {
+    let mut batch = SqlBatch::parse(sql)?;
+    let last = batch
+        .statements()
+        .iter()
+        .rev()
+        .find(|stmt| !matches!(stmt, Statement::Commit));
+    let tightened =
+        matches!(last, Some(Statement::Select(q)) if q.limit.is_none_or(|n| n > ROW_PROBE));
+    batch.cap_select_rows(ROW_PROBE);
+    Ok((batch, tightened))
+}
 
 fn secret() -> Result<String, String> {
     let mut bytes = [0; 32];
@@ -356,18 +375,19 @@ async fn action(
 }
 
 impl Active {
-    fn change(&mut self, app: &Server, name: &str, create: bool) -> Result<(), String> {
+    fn change(&mut self, app: &Server, name: &str, selection: Selection) -> Result<(), String> {
         let next = secret()?;
-        let db = if !create && name == app.catalog.primary {
+        let db = if selection == Selection::Open && name == app.catalog.primary {
             app.db.clone()
         } else {
-            app.catalog.select(name, create)?
+            app.catalog.select(name, selection)?
         };
         self.db = db;
         self.name = name.into();
         // A form from another tab must never be applied to this database.
         self.csrf = next;
-        self.workspace.reset_for_database(name, create);
+        self.workspace
+            .reset_for_database(name, selection != Selection::Open);
         Ok(())
     }
 }
@@ -437,7 +457,19 @@ async fn handle(
                         return Some(Err(StatusCode::FORBIDDEN.into_response()));
                     }
                     let name = fields.get("database").map_or("", String::as_str);
-                    if let Err(e) = state.change(&app, name, action == "database_create") {
+                    let selection = match (action, fields.get("storage").map(String::as_str)) {
+                        ("database_open", _) => Selection::Open,
+                        (_, Some("paged")) => Selection::CreatePaged,
+                        // Pre-existing forms did not send a storage choice.
+                        (_, None | Some("classic")) => Selection::CreateClassic,
+                        _ => {
+                            state
+                                .workspace
+                                .report_error("Choose Paged or Classic v1 storage.".into());
+                            return Some(Ok(Reply::Redirect));
+                        }
+                    };
+                    if let Err(e) = state.change(&app, name, selection) {
                         state.workspace.report_error(e);
                     }
                     return Some(Ok(Reply::Redirect));
@@ -583,9 +615,10 @@ async fn run() -> Result<(), String> {
     let app = Server::new(db, &path, port, bootstrap.clone())?;
     app.keys.startup(&app.catalog.primary, &app.db)?;
     println!(
-        "OxiginDB Web {RELEASE}\nWorkspace       {}/\nDatabase        {}\n\nKeep these tokens private. They change after restart.\nAdmin token:  {}\nViewer token: {}\n\nPress Ctrl+C to stop the server.",
+        "OxiginDB Web {RELEASE}\nWorkspace       {}/\nDatabase        {}\nStorage         {}\n\nKeep these tokens private. They change after restart.\nAdmin token:  {}\nViewer token: {}\n\nPress Ctrl+C to stop the server.",
         app.origin,
         path.display(),
+        catalog::storage_label(&app.db),
         app.admin,
         app.viewer
     );
@@ -782,6 +815,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rest_reports_when_the_sql_row_ceiling_makes_total_a_lower_bound() {
+        let app = start().await;
+        let reader = app.keys.issue("memory", &app.db, "read").unwrap();
+        let rows = (0..1005)
+            .map(|id| format!("({id})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        app.db
+            .execute(&format!(
+                "CREATE TABLE t(id INT); INSERT INTO t VALUES {rows}"
+            ))
+            .unwrap();
+        for (limit, total, capped) in [
+            ("", 1001, true),
+            (" LIMIT 1004", 1001, true),
+            (" LIMIT 1001", 1001, false),
+            (" LIMIT 1000", 1000, false),
+            (" LIMIT 10 OFFSET 1000", 5, false),
+        ] {
+            let query =
+                format!(r#"{{"sql":"SELECT id FROM t; SELECT id FROM t{limit}","limit":1000}}"#);
+            let (code, response) = api_http(&app, "query", &reader, Some(&query), "").await;
+            assert_eq!(code, 200);
+            assert_eq!(response["total"], total);
+            assert_eq!(response["total_capped"], capped);
+            assert_eq!(response["truncated"], total > 1000);
+            assert_eq!(response["rows"].as_array().unwrap().len(), total.min(1000));
+        }
+        let count = r#"{"sql":"SELECT COUNT(*) FROM t"}"#;
+        let (_, response) = api_http(&app, "query", &reader, Some(count), "").await;
+        assert_eq!(response["rows"], serde_json::json!([[1005]]));
+        assert_eq!(response["total_capped"], false);
+    }
+
+    #[tokio::test]
     async fn admin_can_issue_once_revoke_and_restore_only_closed_databases() {
         let dir = tempfile::tempdir().unwrap();
         let app = start_with_path(&dir.path().join("Main.oxdb")).await;
@@ -794,6 +862,7 @@ mod tests {
             )
         };
         send(&app, "/", a, Some(&post("database_create&database=Test"))).await;
+        assert!(!session(&app, a).state.lock().unwrap().db.is_paged());
         send(&app, "/", a, Some(&post("api_issue&scope=read"))).await;
         let page = send(&app, "/", a, None).await;
         let key = page
@@ -853,8 +922,12 @@ mod tests {
         let before = csrf(a);
         let admin_home = send(&app, "/", a, None).await;
         assert!(admin_home.contains(RELEASE) && admin_home.contains("New database"));
+        assert!(admin_home.contains(r#"name="storage" value="paged" checked"#));
+        assert!(admin_home.contains(r#"name="storage" value="classic""#));
         let viewer_home = send(&app, "/", v, None).await;
         assert!(viewer_home.contains(RELEASE) && !viewer_home.contains("New database"));
+        assert!(!viewer_home.contains(r#"name="storage""#));
+        assert!(viewer_home.contains("Connected · Classic v1"));
         for action in [
             "database_create",
             "database_open",
@@ -863,7 +936,10 @@ mod tests {
             "api_issue",
             "api_revoke",
         ] {
-            let body = format!("csrf={}&action={action}&database=Example", csrf(v));
+            let body = format!(
+                "csrf={}&action={action}&database=Example&storage=paged",
+                csrf(v)
+            );
             assert!(
                 send(&app, "/", v, Some(&body))
                     .await
@@ -871,7 +947,17 @@ mod tests {
             );
         }
         assert!(app.catalog.names().unwrap().is_empty());
-        let body = format!("csrf={before}&action=database_create&database=Example");
+        let invalid =
+            format!("csrf={before}&action=database_create&database=Example&storage=other");
+        send(&app, "/", a, Some(&invalid)).await;
+        assert!(app.catalog.names().unwrap().is_empty());
+        assert!(
+            send(&app, "/", a, None)
+                .await
+                .contains("Choose Paged or Classic")
+        );
+        assert_eq!(before, csrf(a));
+        let body = format!("csrf={before}&action=database_create&database=Example&storage=paged");
         assert!(
             send(&app, "/", a, Some(&body))
                 .await
@@ -882,6 +968,9 @@ mod tests {
             new_page.contains("Created Example") && new_page.contains("Create your first table")
         );
         assert!(!new_page.contains("old_data"));
+        assert!(new_page.contains("Connected · Paged · 16 MiB cache"));
+        let listing = send(&app, "/?page=databases", a, None).await;
+        assert!(listing.contains("<small>Paged · 16 MiB cache</small>"));
         assert!(send(&app, "/", v, None).await.contains("old_data"));
         let stale = format!("csrf={before}&action=commit&sql=CREATE+TABLE+wrong(id+INT)");
         assert!(
@@ -898,7 +987,10 @@ mod tests {
                 .await
                 .starts_with("HTTP/1.1 303")
         );
-        let dup = format!("csrf={}&action=database_create&database=example", csrf(a));
+        let dup = format!(
+            "csrf={}&action=database_create&database=example&storage=classic",
+            csrf(a)
+        );
         send(&app, "/", a, Some(&dup)).await;
         assert!(send(&app, "/", a, None).await.contains("already exists"));
         for name in ["Main", "Example"] {
@@ -911,6 +1003,7 @@ mod tests {
             let state = session(&app, a);
             let state = state.state.lock().unwrap();
             let s = state.db.schema().unwrap();
+            assert_eq!(state.db.is_paged(), name == "Example");
             assert_eq!(s.tables.len(), 1);
             assert_eq!(
                 s.tables[0].name,
@@ -921,6 +1014,14 @@ mod tests {
                 }
             );
         }
+        let classic = format!(
+            "csrf={}&action=database_create&database=Legacy&storage=classic",
+            csrf(a)
+        );
+        send(&app, "/", a, Some(&classic)).await;
+        let old_format = send(&app, "/", a, None).await;
+        assert!(old_format.contains("Created Legacy"));
+        assert!(old_format.contains("Connected · Classic v1"));
         app.sessions.lock().unwrap().clear();
     }
 

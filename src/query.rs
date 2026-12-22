@@ -3,6 +3,12 @@
 use crate::engine::{Matches, State, Table};
 use crate::model::*;
 use std::{borrow::Cow, cmp::Ordering, collections::HashMap};
+#[path = "columnar.rs"]
+pub(crate) mod columnar;
+#[path = "paged/select.rs"]
+pub(crate) mod disk;
+#[path = "ordered.rs"]
+mod ordered;
 
 type Db<T> = Result<T, String>;
 
@@ -320,7 +326,7 @@ struct Scan<'a> {
     table: &'a Table,
     predicate: Option<Predicate<'a>>,
     seek: Option<Seek<'a>>,
-    primary_desc: Option<bool>,
+    path: Option<ordered::Path>,
     adaptive: Option<crate::optimize::Candidates>,
 }
 
@@ -338,7 +344,7 @@ impl<'a> Scan<'a> {
             table,
             predicate,
             seek,
-            primary_desc: None,
+            path: None,
             adaptive: None,
         })
     }
@@ -349,15 +355,10 @@ impl<'a> Scan<'a> {
             // Only the iterator cursor is copied, never the posting list.
             return Box::new(s.ids.clone().map(|i| (i, &table.rows[&i])));
         }
-        if let Some(desc) = self.primary_desc {
-            let rows = table.primary_ids().map(|id| (id, &table.rows[&id]));
-            return if desc {
-                Box::new(rows.rev())
-            } else {
-                Box::new(rows)
-            };
+        if let Some(path) = &self.path {
+            return path.rows(table);
         }
-        Box::new(table.rows.iter().map(|(&i, r)| (i, r)))
+        Box::new(table.rows.iter())
     }
 
     fn accepts(&self, row: Record) -> bool {
@@ -444,7 +445,7 @@ impl<'a> Scan<'a> {
 
 /// Mutations and SELECT share the same type checks, index choices and null rules.
 pub fn matching_ids(table: &Table, name: &str, filter: Option<&Expr>) -> Db<Vec<u64>> {
-    let scan = Scan::bind(
+    let mut scan = Scan::bind(
         &Layout {
             left: (name, table),
             right: None,
@@ -457,6 +458,7 @@ pub fn matching_ids(table: &Table, name: &str, filter: Option<&Expr>) -> Db<Vec<
     {
         return Ok(seek.ids.clone().take(n).collect());
     }
+    scan.plan_range();
     Ok(scan
         .rows()
         .filter_map(|(i, r)| scan.accepts(Record(r, &[])).then_some(i))
@@ -496,7 +498,7 @@ impl<'a> BoundJoin<'a> {
 impl<'a> Scan<'a> {
     /// The consumer can stop early for unordered queries with a LIMIT.
     fn visit(&self, join: Option<&BoundJoin<'a>>, mut emit: impl FnMut(Record<'a>) -> bool) {
-        if join.is_none() && self.seek.is_none() && self.primary_desc.is_none() {
+        if join.is_none() && self.seek.is_none() && self.path.is_none() {
             self.visit_table(emit);
             return;
         }
@@ -924,11 +926,15 @@ fn describe(
                     q.from.table, scan.table.columns[candidates.col].name
                 ),
             );
-        } else if let Some(desc) = scan.primary_desc {
-            let direction = if desc { "DESC" } else { "ASC" };
+        } else if let Some(path) = &scan.path {
             step(
-                "Index Scan",
-                format_args!("{} · PRIMARY KEY {direction}", q.from.table),
+                path.operation(),
+                format_args!(
+                    "{}.{} · {}",
+                    q.from.table,
+                    scan.table.columns[path.col()].name,
+                    path.detail()
+                ),
             );
         } else {
             step(
@@ -1074,23 +1080,8 @@ pub(crate) fn select_bound(
         .map(|j| BoundJoin::bind(&layout, j))
         .transpose()?;
     let mut out = Output::bind(&layout, query)?;
-    // Both supported joins preserve left-side order. Traversing the primary
-    // B-tree lets the LIMIT consumer stop as soon as its page is complete.
-    if query.limit.is_some()
-        && !out.grouped
-        && scan.seek.is_none()
-        && let [(field, desc)] = out.order.as_slice()
-        && let Some(pk) = scan.table.primary
-        && out.fields[*field].col == Some(pk)
-    {
-        scan.primary_desc = Some(*desc);
-        out.order.clear();
-    }
-    if join.is_none()
-        && scan.seek.is_none()
-        && scan.primary_desc.is_none()
-        && query.limit != Some(0)
-    {
+    scan.plan_access(&mut out, query);
+    if join.is_none() && scan.seek.is_none() && scan.path.is_none() && query.limit != Some(0) {
         scan.try_adaptive(explain);
     }
     let fast_count =
@@ -1099,6 +1090,20 @@ pub(crate) fn select_bound(
         } else {
             None
         };
+    if fast_count.is_none()
+        && join.is_none()
+        && out.grouped
+        && let Some(result) = ordered::cover(&scan, &out, query, explain)
+    {
+        return Ok(result);
+    }
+    if fast_count.is_none()
+        && join.is_none()
+        && out.grouped
+        && let Some(result) = columnar::aggregate(&scan, &out, query, explain)
+    {
+        return result;
+    }
     let mut result = describe(
         &scan,
         join.as_ref(),
@@ -1344,7 +1349,7 @@ mod tests {
         let q = "SELECT id FROM a WHERE n=20.0 AND id>2";
         let before = db.execute(q).unwrap();
         assert_eq!(before.rows, vec![vec![Int(3)]]);
-        assert!(before.plan.contains("Table Scan"));
+        assert!(before.plan.contains("Index Range"));
         db.execute("CREATE INDEX n_a ON a(n)").unwrap();
         let after = db.execute(q).unwrap();
         assert_eq!(before.rows, after.rows);

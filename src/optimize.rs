@@ -75,7 +75,7 @@ impl Index {
             reserved: bytes,
         };
         index.postings.try_reserve_exact(rows).ok()?;
-        for (&id, row) in &table.rows {
+        for (id, row) in table.rows.iter() {
             index.postings.push((index.hash.hash_one(&row[col]), id));
         }
         // Equal hashes stay in row ID order, preserving scan order and ties.
@@ -138,6 +138,12 @@ impl Candidates {
 }
 
 impl Adaptive {
+    pub fn invalidate(&mut self, cols: &[usize]) {
+        let cache = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
+        cache.probes.retain(|(col, _)| !cols.contains(col));
+        cache.active.retain(|entry| !cols.contains(&entry.col));
+    }
+
     /// Called once per mutation under an exclusive database lock, including
     /// undo. A rollback must discard any index learned from uncommitted rows.
     pub fn clear(&mut self) {

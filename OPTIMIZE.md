@@ -1,6 +1,8 @@
 # Automatic indexes
 
-OxiginDB learns from repeated selective table scans while a database is open. This works for new databases and existing files. It requires no migration, maintenance job or additional files. Automatic indexes disappear on close. User-defined indexes keep their usual durability and constraint behavior.
+[Paged](PAGED.md) maintains its primary and explicit secondary indexes on disk across restarts. It also maintains exact column counts and integer sums as rows change. Read-only scans never create a persistent secondary index.
+
+Classic and in-memory databases learn from repeated selective table scans while a database is open. It requires no migration, maintenance job or additional files. Automatic indexes disappear on close. User-defined indexes keep their usual durability and constraint behavior.
 
 ## What triggers an index
 
@@ -22,7 +24,7 @@ In an otherwise idle database, the first three complete scans train the optimize
 - Each table tracks up to eight candidate columns and keeps up to two active indexes until a mutation or close. All open databases in one process share a 64 MiB limit on index entries. Each entry holds a randomized hash and row ID in 16 bytes. This limit excludes metadata, allocator overhead, the original rows and query results.
 - Every candidate row is checked against the SQL predicate before projection, grouping or pagination. Candidate IDs follow the same order as a table scan. Concurrent readers can fall back to scanning while another query builds an index.
 
-The database invalidates training and automatic indexes for a table when a write or index change touches it. Undo also discards indexes built against uncommitted changes. This favors read-heavy workloads. For a lookup column that needs predictable latency immediately after opening or writing, use an explicit `CREATE INDEX`.
+An update invalidates affected columns. Inserts, deletes and index changes reset table-level training and automatic indexes. Undo also discards indexes built against uncommitted changes. This favors read-heavy workloads. For a lookup column that needs predictable latency immediately after opening or writing, use an explicit `CREATE INDEX`.
 
 ## Inspect active indexes
 

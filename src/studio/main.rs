@@ -7,6 +7,7 @@ mod editor;
 mod highlight;
 mod results;
 mod sidebar;
+mod storage;
 mod style;
 #[cfg(test)]
 mod tests;
@@ -17,6 +18,7 @@ use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, Messag
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
+use storage::Storage;
 use style::*;
 
 const ORDERS: &str = include_str!("../../examples/bestellungen.sql");
@@ -280,6 +282,7 @@ struct Studio {
     full: bool,
     help: bool,
     builder: Option<builder::Builder>,
+    new_storage: Option<Storage>,
     focus: bool,
     notice: Option<(String, Instant)>,
 }
@@ -323,6 +326,7 @@ impl Studio {
             full: false,
             help: false,
             builder: None,
+            new_storage: None,
             focus: false,
             notice: None,
         };
@@ -333,6 +337,7 @@ impl Studio {
             Ok("plan") => s.tabs[0].view = View::Plan,
             Ok("help") => s.help = true,
             Ok("builder") => s.builder_example(),
+            Ok("storage") => s.new_storage = Some(Storage::default()),
             _ => {}
         }
         s
@@ -571,34 +576,48 @@ impl Studio {
             ));
             return;
         }
-        let dlg = FileDialog::new().add_filter("OxiginDB", &["oxdb"]);
-        let choice = if create {
-            dlg.set_file_name(self.lang.text("Project.oxdb", "Projekt.oxdb"))
-                .save_file()
+        if create {
+            self.new_storage = Some(Storage::default());
         } else {
-            dlg.pick_file()
-        };
-        if let Some(path) = choice
-            && self.resolve_all()
-            && let Err(error) = self.switch_to(path, create)
-        {
-            show_err(&error);
+            self.pick_database(None);
         }
     }
-    fn switch_to(&mut self, path: PathBuf, create: bool) -> Result<(), String> {
-        let db = if create {
-            Database::create(&path)?
-        } else {
-            Database::open_existing(&path)?
+    fn pick_database(&mut self, create: Option<Storage>) -> bool {
+        let dlg = FileDialog::new().add_filter("OxiginDB", &["oxdb"]);
+        let choice = match create {
+            Some(format) => dlg
+                .set_title(format!(
+                    "{}  ·  {}",
+                    self.lang.text("New database", "Neue Datenbank"),
+                    format.name()
+                ))
+                .set_file_name(self.lang.text("Project.oxdb", "Projekt.oxdb"))
+                .save_file(),
+            None => dlg.pick_file(),
+        };
+        let Some(path) = choice else { return false };
+        if !self.resolve_all() {
+            return false;
+        }
+        if let Err(error) = self.switch_to(path, create) {
+            show_err(&error);
+            return false;
+        }
+        true
+    }
+    fn switch_to(&mut self, path: PathBuf, create: Option<Storage>) -> Result<(), String> {
+        let db = match create {
+            Some(format) => format.create(&path)?,
+            None => Database::open_existing(&path)?,
         };
         // Do not change the active document until the new database is ready.
         self.schema = db.schema()?;
         self.db = Arc::new(db);
-        self.sample = !create && path == sample_path();
+        self.sample = create.is_none() && path == sample_path();
         self.path = Some(path);
         self.notice = None;
         self.start_tabs();
-        if create {
+        if create.is_some() {
             self.notify(
                 self.lang
                     .text("Empty database created", "Leere Datenbank erstellt"),
@@ -786,7 +805,7 @@ impl Studio {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             }
         }
-        if !self.help && self.builder.is_none() {
+        if !self.help && self.builder.is_none() && self.new_storage.is_none() {
             self.shortcuts(ctx);
         }
         CentralPanel::default()
@@ -848,6 +867,8 @@ impl Studio {
             self.help_modal(ctx);
         } else if self.builder.is_some() {
             self.builder_modal(ctx);
+        } else if self.new_storage.is_some() {
+            self.storage_modal(ctx);
         }
         #[cfg(feature = "screenshot")]
         if let Ok(path) = std::env::var("OXIGIN_SCREENSHOT") {

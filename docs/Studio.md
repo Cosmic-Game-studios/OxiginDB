@@ -39,19 +39,30 @@ For a second example, open **Revenue by city**. The query adds up paid and shipp
 
 ## Create your own database
 
-1. Select **New database** and choose a new file name such as `shop.oxdb`. Studio creates an empty database. The **First table** example waits for you to run it.
+1. Select **New database** and choose **Paged** or **Classic v1**. Select **Choose file…** and enter a new name such as `shop.oxdb`. Studio creates an empty database. The **First table** example waits for you to run it.
 2. Edit the example or replace it with your own SQL. Highlight a statement to see the selected character count. **Copy SQL** copies the selection or the whole tab.
 3. Choose **Preview** to test your SQL and automatically roll back every change. Leave out explicit transaction commands. Preview reports success or errors and stays out of History.
 4. Choose **Run query** to apply the whole tab or **Run selected** to apply just the selection. Each run is one transaction. If a statement fails, OxiginDB rolls back the run. Studio shows the last result.
 5. Use **Backup** to save a compact database copy under a new name. **Ctrl+S** saves the SQL text. Switching databases clears tabs and history. Studio offers to save each edited script before switching databases, closing a tab or quitting. Cancel to keep working.
 
-> **Pre-Preview** · Use test data and keep independent backups. Future versions may change the file format. Only one process can open a database file at a time. If the status bar says **Temporary**, save a backup before closing Studio.
+> **Pre-Preview** · Use test data and keep independent backups. Future versions may change the file format. Only one process can open a Classic file at a time. If the status bar says **Temporary**, save a backup before closing Studio.
+
+### Choose a file format
+
+| Format | How Studio uses memory |
+|---|---|
+| **Paged** · recommended default | Reads pages from disk when needed. Studio starts new databases with a 16 MiB page cache. |
+| **Classic v1** | Loads all rows into memory when you open the file. The built-in Atelier example uses this original file format. |
+
+Use **Open** for an existing file. Studio detects its format automatically and shows it at the left of the status bar. Hover over **Paged** to see the configured page cache size.
+
+The page cache is only part of Studio’s memory use. Paged queries have a separate 16 MiB working budget for retained rows and groups. A query that exceeds this budget can fail. Select only the columns you need, filter on an indexed field and use `LIMIT 100` to restrict the rows returned. Filtering in the results pane happens after Studio receives the rows.
 
 ## Remove or restore a database
 
 Switch to a different database and close any other apps using the file. Select the **trash icon** beside **Open**, choose the closed `.oxdb` file and confirm the full path. Studio checks the file and moves it to a unique folder inside **OxiginDB Trash** beside the original. This local folder is separate from the Windows Recycle Bin.
 
-Choose **Yes** at the restore prompt to undo immediately. Later, move the file back manually under an unused name. Studio refuses managed web database folders, linked paths and incomplete files. On non-Windows systems the drive must support hard links.
+Choose **Yes** at the restore prompt to undo immediately. Later, move the file back manually under an unused name. Studio refuses managed web database folders and linked paths. On non-Windows systems the drive must support hard links.
 
 ## Windows shortcuts
 

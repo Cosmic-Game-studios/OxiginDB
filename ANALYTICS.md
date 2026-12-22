@@ -57,8 +57,10 @@ Use `Database::open("sales.oxdb")?` for persistence. The import summary contains
 
 ## Cost and limits
 
-The importer makes two passes over the input before taking the write lock. It retains the input, decoded rows and space for the new table during the operation. For a file-backed database, the serialized transaction must fit the 128 MiB log record limit. Encoded size can exceed the CSV file size.
+Paged infers the schema from the full CSV string, then decodes rows in batches targeting 256 KiB during a single transaction. Large individual records can exceed that target. The input string itself stays in memory. Classic decodes all rows before writing. Its serialized log record must fit within 128 MiB.
 
 Profiling counts non-null values in `count` and `distinct`. Missing values appear separately in `nulls`. Minimum and maximum ignore missing values. Only numeric columns with at least one value have an average.
 
-At 4,096 cells or more, multiple columns can run concurrently in the Rayon worker pool. Smaller tables and single-column tables use a sequential scan. Primary keys and unique indexes give the distinct count directly from the non-null count. Other columns use exact hash sets of borrowed values. Memory use grows with the number of distinct values in concurrently scanned columns. Other readers can continue during profiling. Writers wait for the read lock to be released.
+In Paged, profiling reads a consistent snapshot and uses available indexes. For other columns, exact distinct counts spill to temporary disk storage when the shared 1 MiB buffer fills. Allow space for temporary files.
+
+In Classic, at 4,096 cells or more, multiple columns can run concurrently in the Rayon worker pool. Smaller tables and single-column tables use a sequential scan. Primary keys and unique indexes give the distinct count directly from the non-null count. Other columns use exact hash sets of borrowed values. Memory use grows with the number of distinct values in concurrently scanned columns. Other readers can continue during profiling. Writers wait for the read lock to be released.

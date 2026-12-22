@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "OxiginDB local HTTP API",
-    "version": "0.2.0-pre-preview",
+    "version": "0.3.0-pre-preview",
     "description": "OxiginWeb serves this API on loopback. Each bearer key grants read or write access to one database. Write access includes read access. GET requests have no body. POST requests require application/json. Query strings are rejected. Request bodies and serialized success responses are each limited to 1 MiB."
   },
   "servers": [
@@ -141,7 +141,7 @@
           "Database"
         ],
         "summary": "Inspect automatic indexes",
-        "description": "Returns the current in-memory adaptive indexes and their usage counters.",
+        "description": "Returns the current in-memory adaptive indexes and their usage counters. Paged databases return an empty list.",
         "x-required-access": "read",
         "responses": {
           "200": {
@@ -657,7 +657,7 @@
           "bytes": {
             "type": "integer",
             "minimum": 0,
-            "description": "Current database log length in bytes."
+            "description": "Current database file length in bytes."
           }
         }
       },
@@ -789,7 +789,7 @@
         "type": "string",
         "minLength": 1,
         "maxLength": 131072,
-        "description": "One or more SQL statements. The server enforces a maximum of 131,072 UTF-8 bytes after JSON decoding. Use SQL LIMIT to bound the actual result."
+        "description": "One or more SQL statements. The server enforces a maximum of 131,072 UTF-8 bytes after JSON decoding. Each SELECT returns at most 1,001 rows before the JSON limit. Smaller SQL limits and offsets are preserved."
       },
       "QueryRequest": {
         "type": "object",
@@ -825,6 +825,7 @@
           "columns",
           "rows",
           "total",
+          "total_capped",
           "truncated",
           "plan"
         ],
@@ -850,7 +851,11 @@
           "total": {
             "type": "integer",
             "minimum": 0,
-            "description": "Row count from the last statement, after SQL LIMIT and before the API limit."
+            "description": "Row count from the last statement, after SQL pagination and before the API limit. A lower bound when total_capped is true."
+          },
+          "total_capped": {
+            "type": "boolean",
+            "description": "True when Web reduced the last SELECT's limit and reached 1,001 rows. Use COUNT(*) with the same filter for an exact count."
           },
           "truncated": {
             "type": "boolean",

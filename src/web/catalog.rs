@@ -11,6 +11,28 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+pub const PAGED_CACHE_MIB: usize = 16;
+const MIB: usize = 1024 * 1024;
+
+pub fn storage_label(db: &Database) -> String {
+    if !db.is_paged() {
+        return "Classic v1".into();
+    }
+    match db.cache_bytes() {
+        Some(bytes) if bytes.is_multiple_of(MIB) => format!("Paged · {} MiB cache", bytes / MIB),
+        Some(bytes) if bytes.is_multiple_of(1024) => format!("Paged · {} KiB cache", bytes / 1024),
+        Some(bytes) => format!("Paged · {bytes} B cache"),
+        None => "Paged".into(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Selection {
+    Open,
+    CreateClassic,
+    CreatePaged,
+}
+
 pub struct Catalog {
     pub primary: String,
     folder: PathBuf,
@@ -161,7 +183,7 @@ impl Catalog {
         Ok(names)
     }
 
-    pub fn select(&self, name: &str, create: bool) -> Result<Arc<Database>, String> {
+    pub fn select(&self, name: &str, selection: Selection) -> Result<Arc<Database>, String> {
         validate(name)?;
         let key = name.to_lowercase();
         let mut handles = self
@@ -169,7 +191,7 @@ impl Catalog {
             .lock()
             .map_err(|_| "Database catalog unavailable.")?;
         handles.retain(|_, db| db.strong_count() > 0);
-        if create {
+        if selection != Selection::Open {
             if key == self.primary.to_lowercase()
                 || occupied(&self.folder, &key)?
                 || handles.contains_key(&key)
@@ -195,10 +217,10 @@ impl Catalog {
             }
         }
         let path = self.folder.join(format!("{name}.oxdb"));
-        let db = Arc::new(if create {
-            Database::create(&path)?
-        } else {
-            Database::open_existing(&path)?
+        let db = Arc::new(match selection {
+            Selection::CreateClassic => Database::create(&path)?,
+            Selection::CreatePaged => Database::create_paged(&path, PAGED_CACHE_MIB * MIB)?,
+            Selection::Open => Database::open_existing(&path)?,
         });
         handles.insert(key, Arc::downgrade(&db));
         Ok(db)
@@ -300,6 +322,7 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Selection::{CreateClassic, CreatePaged, Open};
 
     #[test]
     fn case_aliases_must_be_unambiguous() {
@@ -311,6 +334,12 @@ mod tests {
 
     #[test]
     fn closed_database_roundtrips_with_its_name_reserved() {
+        for storage in [CreateClassic, CreatePaged] {
+            roundtrip(storage);
+        }
+    }
+
+    fn roundtrip(storage: Selection) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Main.oxdb");
         let catalog = Catalog::new(&path);
@@ -321,7 +350,8 @@ mod tests {
             }
         }
         assert!(!catalog.folder.exists());
-        let db = catalog.select("Café", true).unwrap();
+        let db = catalog.select("Café", storage).unwrap();
+        assert_eq!(db.is_paged(), storage == CreatePaged);
         db.execute("CREATE TABLE a(id INT PRIMARY KEY);INSERT INTO a VALUES (42)")
             .unwrap();
         let session = db.clone();
@@ -334,34 +364,41 @@ mod tests {
         );
         drop(session);
         let file = catalog.folder.join("Café.oxdb");
-        let bytes = fs::read(&file).unwrap();
         let foreign = Database::open_existing(&file).unwrap();
         assert!(catalog.recycle("Café", false).is_err());
         drop(foreign);
+        // Opening a Paged store can update its internal metadata. Compare
+        // the closed file immediately before and after each move.
+        let bytes = fs::read(&file).unwrap();
         catalog.recycle("Café", false).unwrap();
         assert!(catalog.names().unwrap().is_empty());
         assert!(!file.exists());
         let catalog = Catalog::new(&path);
         assert_eq!(catalog.trashed().unwrap(), ["Café"]);
-        assert!(catalog.select("CAFÉ", true).is_err());
-        assert!(catalog.select("Café", false).is_err());
+        assert!(catalog.select("CAFÉ", CreateClassic).is_err());
+        assert!(catalog.select("CAFÉ", CreatePaged).is_err());
+        assert!(catalog.select("Café", Open).is_err());
         let archived = catalog.folder.join(".trash/Café.oxdb");
-        assert_eq!(fs::read(&archived).unwrap(), bytes);
+        assert!(
+            fs::read(&archived).unwrap() == bytes,
+            "Trash changed the file"
+        );
         let external = Database::open_existing(&archived).unwrap();
         assert!(catalog.recycle("Café", true).is_err());
         drop(external);
+        let bytes = fs::read(&archived).unwrap();
         catalog.recycle("Café", true).unwrap();
         assert!(catalog.trashed().unwrap().is_empty());
-        assert_eq!(fs::read(&file).unwrap(), bytes);
+        assert!(
+            fs::read(&file).unwrap() == bytes,
+            "Restore changed the file"
+        );
+        let restored = catalog.select("Café", Open).unwrap();
+        assert_eq!(restored.is_paged(), storage == CreatePaged);
+        assert_eq!(restored.schema().unwrap().tables[0].rows, 1);
         assert_eq!(
-            catalog
-                .select("Café", false)
-                .unwrap()
-                .schema()
-                .unwrap()
-                .tables[0]
-                .rows,
-            1
+            restored.execute("SELECT id FROM a").unwrap().rows,
+            vec![vec![oxigindb::Value::Int(42)]]
         );
     }
 
@@ -369,7 +406,7 @@ mod tests {
     fn name_conflicts_and_incomplete_logs_are_never_overwritten() {
         let dir = tempfile::tempdir().unwrap();
         let catalog = Catalog::new(&dir.path().join("Main.oxdb"));
-        drop(catalog.select("Orders", true).unwrap());
+        drop(catalog.select("Orders", CreateClassic).unwrap());
         let source = catalog.folder.join("Orders.oxdb");
         let trash = catalog.folder.join(".trash");
         fs::create_dir(&trash).unwrap();
@@ -379,7 +416,7 @@ mod tests {
         assert!(catalog.recycle("Orders", false).is_err());
         assert_eq!(fs::read(&source).unwrap(), before);
         assert_eq!(fs::read(&other).unwrap(), b"keep");
-        drop(catalog.select("Sales", true).unwrap());
+        drop(catalog.select("Sales", CreateClassic).unwrap());
         catalog.recycle("Sales", false).unwrap();
         let blocker = catalog.folder.join("sALES.oxdb");
         fs::write(&blocker, b"keep existing").unwrap();
@@ -398,11 +435,11 @@ mod tests {
     fn malformed_trash_directory_blocks_moves_and_reuse() {
         let dir = tempfile::tempdir().unwrap();
         let catalog = Catalog::new(&dir.path().join("Main.oxdb"));
-        drop(catalog.select("Orders", true).unwrap());
+        drop(catalog.select("Orders", CreateClassic).unwrap());
         fs::write(catalog.folder.join(".trash"), b"occupied").unwrap();
         assert!(catalog.trashed().is_err());
         assert!(catalog.recycle("Orders", false).is_err());
-        assert!(catalog.select("New", true).is_err());
+        assert!(catalog.select("New", CreateClassic).is_err());
         assert_eq!(catalog.names().unwrap(), ["Orders"]);
     }
 
@@ -412,7 +449,7 @@ mod tests {
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         let catalog = Catalog::new(&dir.path().join("Main.oxdb"));
-        drop(catalog.select("Orders", true).unwrap());
+        drop(catalog.select("Orders", CreateClassic).unwrap());
         symlink(
             catalog.folder.join("Orders.oxdb"),
             catalog.folder.join("Alias.oxdb"),
@@ -444,21 +481,21 @@ mod tests {
             "MAIN",
             "a ",
         ] {
-            assert!(catalog.select(bad, true).is_err(), "{bad}");
+            assert!(catalog.select(bad, CreateClassic).is_err(), "{bad}");
         }
         assert!(!catalog.folder.exists());
-        let db = catalog.select("Büro_12", true).unwrap();
+        let db = catalog.select("Büro_12", CreateClassic).unwrap();
         assert!(db.schema().unwrap().tables.is_empty());
         db.execute("CREATE TABLE a (id INT);INSERT INTO a VALUES (1)")
             .unwrap();
-        assert!(catalog.select("büro_12", true).is_err());
-        assert!(Arc::ptr_eq(&db, &catalog.select("Büro_12", false).unwrap()));
+        assert!(catalog.select("büro_12", CreateClassic).is_err());
+        assert!(Arc::ptr_eq(&db, &catalog.select("Büro_12", Open).unwrap()));
         drop(db);
         let restarted = Catalog::new(&dir.path().join("Main.oxdb"));
         assert_eq!(restarted.names().unwrap(), vec!["Büro_12"]);
         assert_eq!(
             restarted
-                .select("Büro_12", false)
+                .select("Büro_12", Open)
                 .unwrap()
                 .schema()
                 .unwrap()
@@ -466,6 +503,6 @@ mod tests {
                 .rows,
             1
         );
-        assert!(restarted.select("missing", false).is_err());
+        assert!(restarted.select("missing", Open).is_err());
     }
 }

@@ -8,6 +8,9 @@ impl Database {
     /// Readers may run concurrently. Writers wait until the last table and
     /// index have been copied. Existing destinations are never replaced.
     pub fn snapshot(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        if let Some(cache) = self.cache_bytes() {
+            return self.copy_to_paged(path, cache);
+        }
         let path = path.as_ref();
         let exists = || {
             format!(

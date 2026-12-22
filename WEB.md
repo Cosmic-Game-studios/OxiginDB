@@ -1,4 +1,4 @@
-# OxiginDB Web · v0.2.0 · Pre-Preview
+# OxiginDB Web · v0.3.0 · Pre-Preview
 
 Open the Windows executable to run a database and its browser interface on the same computer. Leave the console open while you work. Press **Ctrl+C** in that console to stop the server.
 
@@ -19,7 +19,7 @@ Run these examples from the folder containing the executable. Pick one command p
 
 By default the server listens at [127.0.0.1 on port 7433](http://127.0.0.1:7433/) and uses `Daten\Web.oxdb` beside the executable. It adds demo data only when creating the default file. Use `--db PATH` for your own data. An explicit path opens an existing database or creates one in an existing directory. Relative paths resolve from your working directory. Close other OxiginDB programs using that file before you open it.
 
-The sign-in screen and sidebar display the release. You can also run `./OxiginWeb.exe --version`.
+The sign-in screen and sidebar display the release. You can also run `./OxiginWeb.exe --version`. The console reports the startup file's storage mode. Web recognizes existing Paged and Classic v1 files automatically. A new startup file uses Classic v1.
 
 ## Build a visual query
 
@@ -29,13 +29,14 @@ Choose **Visual editor**. On the sample database, select columns from **orders**
 
 1. Select the intended database first. Under **Agents & API**, create a read-only key, copy it once and store it privately. Use [OxiginMCP](MCP.md) for a coding agent or the [REST endpoints](API.md) for an application.
 2. Open **Vector search** to store a passage, JSON metadata and an embedding. Supply vectors from the same external model when searching. The results show cosine similarity and source metadata. [Vector guide](VECTOR.md).
-3. Review **Automatic indexing** under **Agents & API** to see how often a temporary index served a query. [Eligibility and memory limits](OPTIMIZE.md).
+3. On Classic v1, review **Automatic indexing** under **Agents & API** to see how often a temporary index served a query. [Eligibility and memory limits](OPTIMIZE.md). Paged databases index primary keys automatically. Use `CREATE INDEX` for secondary disk indexes.
 
 ## Work with your results
 
 [![Inspecting an order in OxiginDB Web](docs/Web-demo.png)](docs/Web-demo.png)
 
 - Select the arrow beside a table to see column names, data types and primary keys. Select its name to query it.
+- The editor keeps up to 1,000 rows per result, subject to a 2 MiB size estimate. Each `SELECT` can produce one extra row to detect truncation. **At least 1001 rows** means the total may be higher. Use `COUNT(*)` for an exact count or a stable `ORDER BY` with `LIMIT` and `OFFSET` to fetch another page.
 - Press Enter in **Filter rows** to filter the retained rows. Select a column heading to change the sort order. Each query tab keeps its own sort, filter, page and result view.
 - Select a **row number** to see untruncated values, types, empty strings and SQL nulls. Use the arrows in the detail pane to move between rows, including across page boundaries.
 - Drag the lower edge of the editor to resize it. Editor controls keep the current SQL when navigating inside the workspace. A notice identifies results from an earlier version of the draft. Reopen the last closed tab with the history icon next to **Help**. Restoring SQL never executes it.
@@ -44,9 +45,13 @@ Choose **Visual editor**. On the sample database, select columns from **orders**
 ## Create and switch databases
 
 1. Sign in as Admin. Copy any SQL you want to keep. Switching databases resets the open query tabs and session history.
-2. Click **New database** in the top bar. Enter a name such as `my_shop` without the extension, then select **Create database**. OxiginDB creates a new, empty file and switches your session to it. An existing database is never overwritten.
-3. Use **Import CSV** or review the first table example in the editor. Choose **Write controls → Apply changes** to run that example. The example stays unexecuted until you choose to apply it.
-4. Click the current database name in the sidebar to switch back. Admins can reopen these databases after a server restart. Viewers remain on the startup database.
+2. Click **New database** in the top bar. Enter a name such as `my_shop` without the extension.
+3. Choose a storage mode. **Paged** is selected by default. It reads pages from disk on demand and saves a 16 MiB page cache setting in the file. **Classic v1** uses the original file format and loads all rows into memory when opened.
+4. Select **Create database**. OxiginDB creates a new, empty file and switches your session to it. An existing database is never overwritten. The sidebar and **Databases** page show the current mode and, for Paged, the configured cache size.
+5. Use **Import CSV** or review the first table example in the editor. Choose **Write controls → Apply changes** to run that example. The example stays unexecuted until you choose to apply it.
+6. Click the current database name in the sidebar to switch back. Admins can reopen these databases after a server restart. Viewers remain on the startup database.
+
+The page cache is one part of memory use. Query results, sorts, joins, analytics, imports and browser sessions can require additional memory. A row limit bounds the output of a query. Some operations still read more rows to compute that output.
 
 [![A new empty database with an editable first table example](docs/Web.png)](docs/Web.png)
 

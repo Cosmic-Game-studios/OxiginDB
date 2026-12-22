@@ -1,6 +1,6 @@
 # String keys and JSON documents
 
-The same OxiginDB database can hold SQL tables, expiring string keys and collections of JSON objects. Every successful write to a file-backed database is committed through its transaction log. A snapshot includes all three data models.
+The same OxiginDB database can hold SQL tables, expiring string keys and collections of JSON objects. Classic commits changes through the transaction log. Paged writes rows and primary indexes together in a disk transaction. A snapshot includes all three data models.
 
 ## Try the Rust API
 
@@ -35,7 +35,7 @@ fn main() -> Result<(), String> {
 }
 ```
 
-Use `Database::open("catalog.oxdb")?` for persistence. With either constructor you can share a database handle using `Arc<Database>`. Each mutation takes a single write lock, including the existence check for insert or replacement. Separate method calls commit independently.
+Use `Database::open("catalog.oxdb")?` for persistence. With either constructor you can share a database handle using `Arc<Database>`. Each mutation runs in a single transaction, including the existence check for insert or replacement. Separate method calls commit independently.
 
 ## String keys
 

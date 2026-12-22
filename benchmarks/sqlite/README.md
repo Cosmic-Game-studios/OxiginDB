@@ -2,7 +2,7 @@
 
 This experiment asks two specific questions. How long does it take to fetch one sensor reading by primary key? How long does it take to count all readings from one sensor? Both databases run inside the same Rust process, with a single reader, warm data and no concurrent writers.
 
-[0.1.1 results](results-0.1.1.csv) · [0.1.0 results](results.csv) · [Rust source](src/main.rs) · [OxiginDB benchmarks](../../BENCHMARK.md)
+[0.3.0 results](results-0.3.0.csv) · [0.1.1 results](results-0.1.1.csv) · [0.1.0 results](results.csv) · [Rust source](src/main.rs) · [OxiginDB benchmarks](../../BENCHMARK.md)
 
 ## Reproduce the comparison
 
@@ -13,6 +13,27 @@ cargo run --release --locked --manifest-path benchmarks/sqlite/Cargo.toml
 ```
 
 This separate Cargo project uses OxiginDB as a local library without the desktop or web features. Only this test project depends on SQLite. The program creates temporary databases and removes them on normal exit. Output lines starting with `#` describe the environment, query plans and medians. The remaining lines form the CSV.
+
+## 0.3.0 Pre-Preview results
+
+The same Windows x64 setup produced the following medians in a development build. Other builds and checks ran on the host during parts of the experiment. Read each pair as an observation of that run. **This experiment uses the Classic engine** for file-backed tests. It does not measure Paged, write latency, startup, or PostgreSQL performance.
+
+| Storage | Query | SQL mode | OxiginDB (µs) | SQLite (µs) |
+| --- | --- | --- | ---: | ---: |
+| Memory | Point lookup | prepared | 0.256 | 0.247 |
+| Memory | Point lookup | literal | 0.629 | 1.384 |
+| Memory | Indexed count | prepared | 0.305 | 1.474 |
+| Memory | Indexed count | literal | 1.186 | 3.256 |
+| File | Point lookup | prepared | 0.341 | 128.288 |
+| File | Point lookup | literal | 0.640 | 128.208 |
+| File | Indexed count | prepared | 0.463 | 122.158 |
+| File | Indexed count | literal | 0.947 | 119.805 |
+| File, exclusive | Point lookup | prepared | 0.167 | 0.227 |
+| File, exclusive | Point lookup | literal | 0.501 | 1.038 |
+| File, exclusive | Indexed count | prepared | 0.503 | 1.450 |
+| File, exclusive | Indexed count | literal | 0.916 | 2.586 |
+
+SQLite completed the prepared in-memory point lookup slightly faster. OxiginDB answered indexed counts faster on these data. The default SQLite file configuration permits sharing between processes, while Classic holds an exclusive file lock. The smaller differences in the exclusive configuration illustrate why the default file results should not be generalized.
 
 ## 0.1.1 Pre-Preview results
 
@@ -80,7 +101,7 @@ SELECT COUNT(*) FROM readings WHERE sensor = ?;
 
 - **Point lookup** always returns one integer for an existing primary key.
 - **Indexed count** returns 100 or 101. OxiginDB can read the number of matching row IDs from its [secondary index](../../src/query.rs). SQLite uses a covering index for this query.
-- **Prepared** reuses a statement within a batch. OxiginDB clones the parsed statement and binds the argument on each execution. SQLite reuses its compiled statement.
+- **Prepared** reuses a statement within a batch. OxiginDB binds the argument to a parsed statement on each execution. SQLite reuses its compiled statement.
 - **Literal** sends SQL text with the integer already substituted, with parsing included in each query. String generation happens before timing.
 
 Each pair of runs uses the same deterministic sequence of keys sampled with replacement. A batch starts with 5,000 warm-up reads, followed by 50,000 timed reads. The program times the whole batch, including result extraction and an assertion against an independently computed integer for every query. It divides elapsed time by 50,000. The engines alternate which one goes first across eight rounds. Data generation, index creation, initial preparation and plan inspection happen outside the measured interval.

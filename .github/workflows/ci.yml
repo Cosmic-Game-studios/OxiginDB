@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   desktop:
-    name: Windows · Studio, Web, CLI, MCP and MySQL
+    name: Windows · Studio, Web, CLI, MCP, PG, replication and MySQL
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -23,7 +23,7 @@ jobs:
       - run: cargo +stable run --locked --bin oxigindb -- --memory --file examples/quickstart.sql --json
 
   headless:
-    name: Linux · Web, CLI, MCP and MySQL
+    name: Linux · Web, CLI, MCP, PG, replication and MySQL
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -31,6 +31,6 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
-      - run: cargo +stable test --locked --no-default-features --features web,mcp,mysql
+      - run: cargo +stable test --locked --no-default-features --features web,mcp,mysql,pg
       - run: cargo +stable run --locked --no-default-features --example profile
       - run: cargo +stable run --locked --no-default-features --example catalog

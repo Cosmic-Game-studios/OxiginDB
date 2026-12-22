@@ -1,4 +1,5 @@
-use oxigindb::{Database, QueryResult, Schema, SqlBatch, Statement, Value};
+use crate::{ROW_LIMIT, ROW_PROBE, web_batch};
+use oxigindb::{Database, QueryResult, Schema, Statement, Value};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
@@ -88,6 +89,7 @@ struct Sheet {
     plan: Option<QueryResult>,
     elapsed: Duration,
     total: usize,
+    total_capped: bool,
     executed: bool,
 }
 impl Sheet {
@@ -101,6 +103,7 @@ impl Sheet {
             plan: None,
             elapsed: Duration::ZERO,
             total: 0,
+            total_capped: false,
             executed: false,
         }
     }
@@ -110,7 +113,9 @@ impl Sheet {
         self.plan = None;
         self.edited = false;
         self.grid = Grid::new();
-        let batch = SqlBatch::parse(&self.sql)?;
+        self.total = 0;
+        self.total_capped = false;
+        let (batch, tightened) = web_batch(&self.sql)?;
         if !batch.is_read_only() && !admin {
             return Err("Your Viewer role can only run read-only queries.".into());
         }
@@ -124,9 +129,10 @@ impl Sheet {
         };
         self.elapsed = start.elapsed();
         self.total = data.rows.len();
+        self.total_capped = tightened && self.total == ROW_PROBE;
         // Keep only a bounded view per tab. Export is always this same result.
         let mut bytes = 0usize;
-        data.rows.truncate(1000);
+        data.rows.truncate(ROW_LIMIT);
         data.rows.retain(|row| {
             for v in row {
                 bytes = bytes.saturating_add(match v {
@@ -243,10 +249,14 @@ impl Workspace {
                             .all(|n| t.columns.iter().any(|c| &c.name == n))
                 })
             };
-            if has_columns(
-                "orders",
-                &["id", "status", "amount", "order_date", "customer_id"],
-            ) && has_columns("customers", &["id", "city", "name"])
+            // Opening a disk-backed database should not run sample joins
+            // and aggregates just because two table names match the demo.
+            if !db.is_paged()
+                && has_columns(
+                    "orders",
+                    &["id", "status", "amount", "order_date", "customer_id"],
+                )
+                && has_columns("customers", &["id", "city", "name"])
             {
                 self.select_table("orders");
                 self.tabs = vec![

@@ -97,7 +97,7 @@ aside .connection{gap:10px;text-align:left}
 aside button.connection:hover{border-color:#52dcb9;background:#20313c}
 .db-current{min-width:0;flex:1}
 .db-current b,.db-option,.db-option strong{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.db-current small{display:block;margin-top:2px}
+.db-current small{display:block;margin-top:2px;white-space:normal;color:#a6becb;line-height:1.35}
 .db-current + .ic{width:15px;height:15px;color:#99b2bf}
 .db-modal .ic{color:inherit}
 .db-modal .pal-title{font-size:20px;letter-spacing:-.4px}
@@ -115,6 +115,17 @@ aside button.connection:hover{border-color:#52dcb9;background:#20313c}
 .db-input{display:flex;align-items:center;margin:8px 0;gap:10px}
 .db-input input{flex:1;height:42px}
 .db-input span{color:var(--muted);font:13px var(--mono)}
+#db-new{max-height:92dvh;overflow:auto;overflow-wrap:anywhere}
+.db-storage{border:0;min-width:0;padding:0;margin:18px 0 0}
+.db-storage legend{font-size:13px;font-weight:600;padding:0}
+.db-storage label{display:flex;align-items:flex-start;gap:11px;cursor:pointer;margin-top:8px;padding:12px;border:1px solid var(--line);border-radius:10px}
+.db-storage label:hover{border-color:var(--muted)}
+.db-storage label:has(:checked){border-color:var(--accent);background:var(--wash)}
+.db-storage input{flex:none;accent-color:var(--accent);margin:2px 0 0;width:16px;height:16px}
+.db-storage em{margin-left:6px;color:var(--accent);font-size:12px;font-style:normal}
+.db-storage small{display:block;font-weight:400;margin-top:3px}
+.db-storage label:has(:checked) small{color:var(--ink)}
+@media(max-width:420px){#db-new{padding:18px}#db-new .row{flex-wrap:wrap}}
 .import-link{margin-top:14px}
 @media(max-width:1140px){header .command span,.crumb{display:none}.command kbd{margin:0}}
 @media(max-width:700px){header .command kbd{display:none}header .command{padding:0 7px}.db-new{gap:4px;padding:0 9px}.db-new span{font-size:12px}}
